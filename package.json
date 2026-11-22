@@ -1,0 +1,40 @@
+{
+  "name": "autheria",
+  "version": "0.1.0",
+  "description": "",
+  "type": "module",
+  "scripts": {
+    "start": "vite",
+    "dev": "vite",
+    "build": "vite build",
+    "serve": "vite preview",
+    "tauri": "tauri",
+    "build:android:apk": "bunx tauri android build --apk -t aarch64",
+    "build:android:aab": "bunx tauri android build --aab -t aarch64",
+    "build:android": "bunx tauri android build --apk --aab -t aarch64"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.119.2",
+    "@tanstack/solid-query": "^5.108.1",
+    "@tanstack/solid-router": "^1.170.43",
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-opener": "^2",
+    "fflate": "^0.8.3",
+    "lucide-solid": "^1.76.0",
+    "openai": "^7.62.0",
+    "solid-js": "^1.9.3",
+    "unrar-js": "^0.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@tanstack/router-plugin": "^1.169.0",
+    "@tanstack/solid-query-devtools": "^5.108.1",
+    "@tanstack/solid-router-devtools": "^1.167.4",
+    "@tauri-apps/cli": "^2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16",
+    "vite-plugin-solid": "^2.11.12"
+  }
+}

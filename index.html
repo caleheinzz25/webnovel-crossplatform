@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f141c" />
+    <link rel="icon" type="image/svg+xml" href="/src/assets/logo.svg" />
+    <title>Autheria - Web Novel Reader</title>
+    <style>
+      .skiptranslate,
+      body > .skiptranslate,
+      div.skiptranslate,
+      [class*="VIpgJd"],
+      [id*="goog-gt"],
+      .goog-te-banner-frame,
+      .goog-te-banner-frame.skiptranslate,
+      iframe.goog-te-banner-frame,
+      iframe.skiptranslate,
+      .VIpgJd-ZVi9I-OR9QNe-HandL,
+      .VIpgJd-ZVi9I-OR9QNe-header,
+      .VIpgJd-ZVi9I-aZ2wEe-wOHMyf,
+      .VIpgJd-ZVi9I-aZ2wEe,
+      .VIpgJd-ZVi9I-aZ2wEe-OVi9Id,
+      .VIpgJd-ZVi9I-aZ2wEe-VaGIjd,
+      #goog-gt-tt,
+      .goog-te-balloon-frame,
+      .goog-tooltip,
+      .goog-tooltip:hover,
+      .goog-te-spinner-pos {
+        display: none !important;
+        visibility: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+        height: 0 !important;
+        width: 0 !important;
+        border: none !important;
+        z-index: -99999 !important;
+      }
+      body {
+        top: 0px !important;
+        position: static !important;
+      }
+      font[style] {
+        background-color: transparent !important;
+        box-shadow: none !important;
+      }
+    </style>
+  </head>
+
+  <body style="background-color: #0f141c; color: #f1f5f9; margin: 0;">
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    
+    <!-- Google Translate Element Container (Hidden) -->
+    <div id="google_translate_element" style="display:none"></div>
+    <script type="text/javascript">
+      (function() {
+        try {
+          var lang = localStorage.getItem('autheria_target_language') || 'id';
+          if (lang && lang !== 'original') {
+            document.cookie = 'googtrans=/auto/' + lang + '; path=/;';
+          }
+        } catch (e) {}
+      })();
+      function googleTranslateElementInit() {
+        if (window.google && window.google.translate) {
+          new window.google.translate.TranslateElement({
+            pageLanguage: 'auto',
+            autoDisplay: false
+          }, 'google_translate_element');
+        }
+      }
+
+      // Observe and immediately hide any Google Translate floating widget or banner injected into DOM
+      try {
+        var gtObserver = new MutationObserver(function(mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+              var node = added[j];
+              if (node.nodeType === 1) {
+                var cls = node.className || '';
+                var id = node.id || '';
+                if (
+                  (typeof cls === 'string' && (cls.indexOf('skiptranslate') !== -1 || cls.indexOf('VIpgJd') !== -1 || cls.indexOf('goog-te') !== -1)) ||
+                  (typeof id === 'string' && (id.indexOf('goog-gt') !== -1 || (id.indexOf('google_translate') !== -1 && id !== 'google_translate_element')))
+                ) {
+                  node.style.setProperty('display', 'none', 'important');
+                  node.style.setProperty('visibility', 'hidden', 'important');
+                  node.style.setProperty('opacity', '0', 'important');
+                  node.style.setProperty('pointer-events', 'none', 'important');
+                  node.style.setProperty('z-index', '-99999', 'important');
+                }
+              }
+            }
+          }
+        });
+        gtObserver.observe(document.documentElement, { childList: true, subtree: true });
+      } catch (err) {}
+    </script>
+    <script type="text/javascript" src="https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit" async defer></script>
+
+    <div id="root"></div>
+
+    <script src="/src/index.tsx" type="module"></script>
+  </body>
+</html>
