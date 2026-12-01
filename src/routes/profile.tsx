@@ -83,6 +83,10 @@ function ProfileComponent() {
   const [editUsername, setEditUsername] = createSignal("");
   const [editBio, setEditBio] = createSignal("");
   const [editAvatar, setEditAvatar] = createSignal("");
+  const [editGeminiKey, setEditGeminiKey] = createSignal("");
+  const [editDeepseekKey, setEditDeepseekKey] = createSignal("");
+  const [editOpenrouterKey, setEditOpenrouterKey] = createSignal("");
+  const [editAiProvider, setEditAiProvider] = createSignal<"gemini" | "deepseek" | "openrouter">("gemini");
   const [isSavingProfile, setIsSavingProfile] = createSignal(false);
 
   const openEditModal = () => {
@@ -90,6 +94,10 @@ function ProfileComponent() {
       setEditUsername(user()!.username);
       setEditBio(user()!.bio || "");
       setEditAvatar(user()!.avatar || "");
+      setEditGeminiKey(user()!.geminiApiKey || "");
+      setEditDeepseekKey(user()!.deepseekApiKey || "");
+      setEditOpenrouterKey(user()!.openrouterApiKey || "");
+      setEditAiProvider(user()!.aiProvider || "gemini");
       setIsEditOpen(true);
     }
   };
@@ -97,7 +105,20 @@ function ProfileComponent() {
   const handleSaveProfile = async () => {
     setIsSavingProfile(true);
     try {
-      await updateUserProfileApi(editUsername(), editBio());
+      await updateUserProfileApi(
+        editUsername(),
+        editBio(),
+        editOpenrouterKey(),
+        editGeminiKey(),
+        editDeepseekKey(),
+        editAvatar()
+      );
+      await updateUserAiSettingsApi({
+        provider: editAiProvider(),
+        geminiApiKey: editGeminiKey(),
+        deepseekApiKey: editDeepseekKey(),
+        openrouterApiKey: editOpenrouterKey(),
+      });
       queryClient.invalidateQueries({ queryKey: ["userProfile"] });
       setIsEditOpen(false);
     } catch (e) {
@@ -211,10 +232,18 @@ function ProfileComponent() {
                 username={editUsername()}
                 bio={editBio()}
                 avatar={editAvatar()}
+                geminiKey={editGeminiKey()}
+                deepseekKey={editDeepseekKey()}
+                openrouterKey={editOpenrouterKey()}
+                aiProvider={editAiProvider()}
                 isSaving={isSavingProfile()}
                 onSetUsername={setEditUsername}
                 onSetBio={setEditBio}
                 onSetAvatar={setEditAvatar}
+                onSetGeminiKey={setEditGeminiKey}
+                onSetDeepseekKey={setEditDeepseekKey}
+                onSetOpenrouterKey={setEditOpenrouterKey}
+                onSetAiProvider={setEditAiProvider}
                 onClose={() => setIsEditOpen(false)}
                 onSave={handleSaveProfile}
               />

@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/solid-router";
-import { createSignal, createEffect, For, Show, createMemo } from "solid-js";
+import { createSignal, createEffect, For, Show, createMemo, onCleanup, Switch, Match } from "solid-js";
 import { createQuery, useQueryClient } from "@tanstack/solid-query";
 import {
   Upload,
@@ -47,10 +47,18 @@ import {
   Wand2,
   ExternalLink,
   CheckCheck,
+  Database,
+  Download,
+  HardDrive,
+  FolderDown,
 } from "lucide-solid";
 import {
   checkNovelUploadEligibilityApi,
   submitNovelUploadApi,
+  checkNovelTitleExistsApi,
+  saveOfflineNovel,
+  downloadAllNovelsExport,
+  getOfflineNovels,
   getUserProfileApi,
   updateUserOpenRouterKeyApi,
   updateUserAiSettingsApi,
@@ -487,6 +495,55 @@ function UploadNovelPage() {
   const [coverUrl, setCoverUrl] = createSignal("");
   const [synopsis, setSynopsis] = createSignal("");
 
+  // Duplicate title checking state
+  const [duplicateTitleWarning, setDuplicateTitleWarning] = createSignal<string | null>(null);
+  const [isCheckingTitle, setIsCheckingTitle] = createSignal(false);
+
+  // Target Upload Mode: SQLite Offline Pribadi vs Publik Cloud
+  const [uploadMode, setUploadMode] = createSignal<"offline" | "cloud">(
+    (typeof window !== "undefined" && (localStorage.getItem("autheria_upload_mode") as "offline" | "cloud")) || "cloud"
+  );
+
+  const handleSelectMode = (mode: "offline" | "cloud") => {
+    setUploadMode(mode);
+    try {
+      localStorage.setItem("autheria_upload_mode", mode);
+    } catch (_) {}
+  };
+
+  // Debounced search for identical novel titles in catalog or pending queue
+  createEffect(() => {
+    const curTitle = title().trim();
+    const curRaw = rawTitle().trim();
+    const curMode = uploadMode();
+    if (!curTitle || curTitle.length < 2) {
+      setDuplicateTitleWarning(null);
+      setIsCheckingTitle(false);
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      setIsCheckingTitle(true);
+      try {
+        const res = await checkNovelTitleExistsApi(curTitle, curRaw, undefined, curMode);
+        if (res.exists) {
+          setDuplicateTitleWarning(
+            res.message ||
+              `Novel dengan judul "${res.existingTitle || curTitle}" sudah ada di sistem. Upload akan dibatalkan jika menggunakan judul yang sama.`
+          );
+        } else {
+          setDuplicateTitleWarning(null);
+        }
+      } catch (err) {
+        console.warn("[upload] check title error:", err);
+      } finally {
+        setIsCheckingTitle(false);
+      }
+    }, 400);
+
+    onCleanup(() => clearTimeout(timer));
+  });
+
   // Search/Filter state for Genres and Tags
   const [genreSearchInput, setGenreSearchInput] = createSignal("");
   const [tagSearchInput, setTagSearchInput] = createSignal("");
@@ -500,6 +557,29 @@ function UploadNovelPage() {
   const [isSubmitting, setIsSubmitting] = createSignal(false);
   const [submitSuccess, setSubmitSuccess] = createSignal(false);
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
+
+  // Offline SQLite Mode & Export State
+  const [offlineSavedNovelId, setOfflineSavedNovelId] = createSignal<string | null>(null);
+  const [isExportModalOpen, setIsExportModalOpen] = createSignal(false);
+  const [exportLoadingFormat, setExportLoadingFormat] = createSignal<string | null>(null);
+  const [exportToastMessage, setExportToastMessage] = createSignal<string | null>(null);
+
+  const handleExportAll = async (format: "sqlite" | "zip" | "json") => {
+    setExportLoadingFormat(format);
+    try {
+      const res = await downloadAllNovelsExport(format);
+      if (res.success) {
+        setExportToastMessage(res.message);
+        setTimeout(() => setExportToastMessage(null), 4000);
+      } else {
+        alert(res.message);
+      }
+    } catch (e: any) {
+      alert("Gagal melakukan export: " + (e?.message || e));
+    } finally {
+      setExportLoadingFormat(null);
+    }
+  };
 
   // Multi-Provider AI Novel Analysis State (Google Gemini, DeepSeek, OpenRouter)
   const [activeAiProvider, setActiveAiProvider] = createSignal<AIProvider>(getSavedAiProvider());
@@ -961,7 +1041,7 @@ function UploadNovelPage() {
       return;
     }
 
-    if (eligibility() && !eligibility()!.canUpload) {
+    if (uploadMode() === "cloud" && eligibility() && !eligibility()!.canUpload) {
       setErrorMessage(
         eligibility()!.message ||
           "Akses unggah terkunci. Fitur ini memerlukan minimal Level 2 (2.000 XP) atau kuota mingguan Anda sedang berjalan."
@@ -971,6 +1051,31 @@ function UploadNovelPage() {
 
     setIsSubmitting(true);
     setErrorMessage(null);
+
+    // Lakukan pencarian judul sebelum upload; jika ada judul yang sama maka batalkan upload
+    try {
+      const titleCheck = await checkNovelTitleExistsApi(
+        title().trim(),
+        rawTitle().trim(),
+        undefined,
+        uploadMode()
+      );
+      if (titleCheck.exists) {
+        setErrorMessage(
+          titleCheck.message ||
+            `Upload dibatalkan: Novel dengan judul "${titleCheck.existingTitle || title().trim()}" sudah ada di sistem. Pengunggahan dibatalkan untuk menghindari duplikasi judul.`
+        );
+        setDuplicateTitleWarning(
+          titleCheck.message ||
+            `Judul "${titleCheck.existingTitle || title().trim()}" sudah ada di sistem. Upload dibatalkan.`
+        );
+        setIsSubmitting(false);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+    } catch (checkErr: any) {
+      console.warn("[upload] Duplicate title search warning:", checkErr);
+    }
 
     // Combine all selected tags, sub-genres, audience, status into tags array
     const compiledTags = [
@@ -982,6 +1087,47 @@ function UploadNovelPage() {
       sourceLanguage(),
     ].filter((v, i, a) => v && a.indexOf(v) === i);
 
+    // 1. OFFLINE SQLITE UPLOAD MODE: Simpan secara offline ke database SQLite lokal
+    if (uploadMode() === "offline") {
+      try {
+        const res = await saveOfflineNovel(
+          {
+            title: title().trim(),
+            rawTitle: rawTitle().trim() || undefined,
+            author: author().trim() || undefined,
+            genre: primaryGenre(),
+            tags: compiledTags,
+            cover: coverUrl().trim() || undefined,
+            synopsis: synopsis().trim() || undefined,
+            publicationStatus: publicationStatus(),
+            chaptersCount: parsedChapters().length || 1,
+            wordsCount: totalWords() || 1000,
+            fileName: file.name,
+            fileSize: file.size,
+            chapters: parsedChapters(),
+          },
+          true
+        );
+
+        if (!res.success) {
+          setErrorMessage(res.error || "Gagal menyimpan novel secara offline ke SQLite.");
+          setIsSubmitting(false);
+          return;
+        }
+
+        setOfflineSavedNovelId(res.novelId);
+        setSubmitSuccess(true);
+        queryClient.invalidateQueries({ queryKey: ["novels"] });
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } catch (err: any) {
+        setErrorMessage(err?.message || "Gagal menyimpan ke database SQLite lokal.");
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
+    // 2. CLOUD PUBLIC UPLOAD MODE: Kirim ke database kurasi publik Supabase
     try {
       await submitNovelUploadApi({
         title: title().trim(),
@@ -1050,25 +1196,44 @@ function UploadNovelPage() {
               Unggah & Bedah Novel (.TXT / .EPUB)
             </h1>
             <Show
-              when={eligibility()?.isAdmin}
+              when={uploadMode() === "offline"}
               fallback={
-                <span class="text-[11px] bg-amber-500/20 text-amber-300 border border-amber-500/40 px-2.5 py-0.5 rounded-full font-mono font-bold">
-                  LEVEL 2+ ACCESS
-                </span>
+                <Show
+                  when={eligibility()?.isAdmin}
+                  fallback={
+                    <span class="text-[11px] bg-amber-500/20 text-amber-300 border border-amber-500/40 px-2.5 py-0.5 rounded-full font-mono font-bold">
+                      LEVEL 2+ CLOUD
+                    </span>
+                  }
+                >
+                  <span class="text-[11px] bg-purple-500/20 text-purple-300 border border-purple-500/40 px-2.5 py-0.5 rounded-full font-mono font-bold">
+                    ADMIN UNLIMITED
+                  </span>
+                </Show>
               }
             >
-              <span class="text-[11px] bg-purple-500/20 text-purple-300 border border-purple-500/40 px-2.5 py-0.5 rounded-full font-mono font-bold">
-                ADMIN UNLIMITED
+              <span class="text-[11px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2.5 py-0.5 rounded-full font-mono font-bold flex items-center gap-1">
+                <Database size={11} />
+                SQLITE OFFLINE AKTIF
               </span>
             </Show>
           </div>
           <p class="text-xs text-[#94a3b8] max-w-2xl leading-relaxed">
-            Semua proses dalam satu alur: Unggah naskah mentah, atur pemecah bab otomatis, pratinjau bab dalam tampilan pembaca, serta lengkapi genre dan tags katalog.
+            Mendukung penyimpanan offline ke database SQLite lokal (privat & hanya Anda yang tahu) atau pengajuan publik ke katalog Autheria.
           </p>
         </div>
 
-        <Show when={eligibility()?.isAdmin}>
-          <div class="shrink-0 relative z-10">
+        <div class="flex items-center gap-2.5 relative z-10 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setIsExportModalOpen(true)}
+            class="px-4 py-2 rounded-xl bg-[#10151f] hover:bg-[#1a2332] border border-[#232d3f] hover:border-blue-500/50 text-[#cbd5e1] hover:text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-2 shadow-sm"
+          >
+            <Download size={15} class="text-blue-400" />
+            <span>Export Semua Novel</span>
+          </button>
+
+          <Show when={eligibility()?.isAdmin}>
             <button
               onClick={() => navigate({ to: "/admin" as any })}
               class="px-4 py-2 rounded-xl bg-purple-950/40 hover:bg-purple-900/50 border border-purple-500/40 text-purple-300 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
@@ -1076,13 +1241,90 @@ function UploadNovelPage() {
               <ShieldAlert size={14} />
               <span>Panel Moderasi Admin</span>
             </button>
-          </div>
-        </Show>
+          </Show>
+        </div>
       </div>
 
-      {/* Access Locked Notice (Inline Card, No Popups) */}
+      {/* Target Upload Mode Selector: SQLite Offline Pribadi vs Publik Cloud */}
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 p-2 bg-[#121824] border border-[#232d3f] rounded-2xl shadow-sm">
+        <button
+          type="button"
+          onClick={() => handleSelectMode("offline")}
+          class={`flex items-start gap-3.5 p-4 rounded-xl text-left transition-all cursor-pointer relative ${
+            uploadMode() === "offline"
+              ? "bg-gradient-to-r from-blue-950/70 to-indigo-950/60 border border-blue-500/60 text-white shadow-md ring-1 ring-blue-500/30"
+              : "hover:bg-[#161c27] text-[#94a3b8] hover:text-white border border-transparent"
+          }`}
+        >
+          <div
+            class={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              uploadMode() === "offline" ? "bg-blue-600 text-white shadow-md shadow-blue-500/30" : "bg-[#1a2332] text-[#64748b]"
+            }`}
+          >
+            <Database size={20} />
+          </div>
+          <div class="space-y-1 flex-1 min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-xs sm:text-sm text-white">Simpan Offline (SQLite Lokal)</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                  <Lock size={10} />
+                  Pribadi
+                </span>
+              </div>
+              <Show when={uploadMode() === "offline"}>
+                <span class="text-[10px] font-bold text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full flex items-center gap-1 shrink-0">
+                  <Check size={11} /> Aktif
+                </span>
+              </Show>
+            </div>
+            <p class="text-[11px] text-[#94a3b8] leading-relaxed">
+              Disimpan ke database SQLite di perangkat ini. Hanya Anda yang dapat membaca dan mengakses, tanpa batas level ataupun koneksi internet.
+            </p>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleSelectMode("cloud")}
+          class={`flex items-start gap-3.5 p-4 rounded-xl text-left transition-all cursor-pointer relative ${
+            uploadMode() === "cloud"
+              ? "bg-gradient-to-r from-purple-950/70 to-blue-950/60 border border-purple-500/60 text-white shadow-md ring-1 ring-purple-500/30"
+              : "hover:bg-[#161c27] text-[#94a3b8] hover:text-white border border-transparent"
+          }`}
+        >
+          <div
+            class={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              uploadMode() === "cloud" ? "bg-purple-600 text-white shadow-md shadow-purple-500/30" : "bg-[#1a2332] text-[#64748b]"
+            }`}
+          >
+            <Upload size={20} />
+          </div>
+          <div class="space-y-1 flex-1 min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-xs sm:text-sm text-white">Unggah Publik (Katalog Cloud)</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                  Publik
+                </span>
+              </div>
+              <Show when={uploadMode() === "cloud"}>
+                <span class="text-[10px] font-bold text-purple-400 bg-purple-500/15 border border-purple-500/30 px-2 py-0.5 rounded-full flex items-center gap-1 shrink-0">
+                  <Check size={11} /> Aktif
+                </span>
+              </Show>
+            </div>
+            <p class="text-[11px] text-[#94a3b8] leading-relaxed">
+              Diajukan ke antrean kurasi katalog komunitas Autheria. Memerlukan minimal Level 2 (2.000 XP) atau akun Admin.
+            </p>
+          </div>
+        </button>
+      </div>
+
+      {/* Access Locked Notice (Hanya muncul jika memilih mode Cloud) */}
       <Show
         when={
+          uploadMode() === "cloud" &&
           !eligibilityQuery.isLoading &&
           eligibility() &&
           !eligibility()!.canUpload &&
@@ -1096,33 +1338,35 @@ function UploadNovelPage() {
           </div>
           <div class="space-y-1.5">
             <h2 class="text-lg sm:text-xl font-bold text-white">
-              Akses Unggah Terkunci (Level 2 Diperlukan)
+              Akses Unggah Cloud Terkunci (Level 2 Diperlukan)
             </h2>
             <p class="text-xs sm:text-sm text-[#94a3b8] max-w-lg mx-auto leading-relaxed">
               Akun Anda saat ini memiliki <strong class="text-white">Level {eligibility()?.userLevel || 1}</strong>.
-              Fitur mengunggah novel baru terbuka bagi pembaca setia dengan minimal{" "}
+              Pengajuan ke katalog publik memerlukan minimal{" "}
               <strong class="text-amber-400">Level 2 (2.000 XP)</strong>.
             </p>
           </div>
 
           <div class="p-3 bg-blue-500/10 border border-blue-500/25 rounded-xl max-w-md mx-auto text-xs text-blue-300 flex items-center justify-center gap-2">
             <Sparkles size={16} class="text-blue-400 shrink-0" />
-            <span>💡 Tip: Dapatkan +1 XP dari setiap bab novel yang Anda baca di Autheria!</span>
+            <span>💡 Anda tetap dapat mengunggah dan membaca secara bebas dengan memilih <strong>Mode Offline (SQLite)</strong> di atas!</span>
           </div>
 
           <div class="pt-2 flex items-center justify-center gap-3 flex-wrap">
             <button
-              onClick={() => navigate({ to: "/login" as any })}
+              type="button"
+              onClick={() => handleSelectMode("offline")}
               class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all cursor-pointer inline-flex items-center gap-2"
+            >
+              <Database size={14} />
+              <span>Gunakan Mode Offline (SQLite)</span>
+            </button>
+            <button
+              onClick={() => navigate({ to: "/login" as any })}
+              class="px-4 py-2 bg-[#10151f] hover:bg-[#1a2332] border border-[#232d3f] text-[#cbd5e1] hover:text-white font-bold text-xs rounded-xl transition-all cursor-pointer inline-flex items-center gap-2"
             >
               <LogIn size={14} />
               <span>Masuk sebagai Admin</span>
-            </button>
-            <button
-              onClick={() => navigate({ to: "/novels" as any })}
-              class="px-4 py-2 bg-[#10151f] hover:bg-[#1a2332] border border-[#232d3f] text-[#cbd5e1] hover:text-white font-bold text-xs rounded-xl transition-all cursor-pointer"
-            >
-              Mulai Membaca Novel
             </button>
           </div>
         </div>
@@ -1135,19 +1379,60 @@ function UploadNovelPage() {
             <CheckCircle2 size={36} />
           </div>
           <div class="space-y-2">
-            <h2 class="text-2xl font-bold text-white">Karya Novel Berhasil Diajukan!</h2>
+            <h2 class="text-2xl font-bold text-white">
+              {uploadMode() === "offline"
+                ? "Novel Berhasil Disimpan di SQLite Lokal!"
+                : "Karya Novel Berhasil Diajukan!"}
+            </h2>
             <p class="text-sm text-[#94a3b8] max-w-lg mx-auto leading-relaxed">
               Karya novel <strong class="text-white">"{title()}"</strong> dengan{" "}
-              <strong class="text-emerald-400">{parsedChapters().length} bab</strong> telah berhasil
-              disimpan ke basis data.
-              {eligibility()?.isAdmin
-                ? " Berkas disetujui langsung sebagai Administrator dan siap dibaca."
-                : " Berkas telah masuk ke antrean moderasi staf admin sebelum tayang di katalog utama."}
+              <strong class="text-emerald-400">{parsedChapters().length} bab</strong> telah berhasil{" "}
+              {uploadMode() === "offline"
+                ? "tersimpan secara pribadi di database SQLite lokal perangkat Anda."
+                : eligibility()?.isAdmin
+                ? "disimpan langsung ke katalog dan siap dibaca publik."
+                : "masuk ke antrean moderasi staf admin sebelum tayang di katalog utama."}
             </p>
+
+            <Show when={uploadMode() === "offline"}>
+              <div class="mt-3 p-3 bg-blue-500/10 border border-blue-500/25 rounded-xl text-xs text-blue-300 max-w-md mx-auto flex items-center justify-center gap-2">
+                <Lock size={15} class="text-blue-400 shrink-0" />
+                <span>Privasi Terjamin: Hanya akun Anda pada perangkat ini yang dapat membaca & mengekspor novel ini.</span>
+              </div>
+            </Show>
           </div>
 
           <div class="pt-4 flex items-center justify-center gap-3 flex-wrap">
-            <Show when={eligibility()?.isAdmin}>
+            <Show when={uploadMode() === "offline"}>
+              <button
+                type="button"
+                onClick={() =>
+                  navigate({
+                    to: `/read/${offlineSavedNovelId() || "offline-" + title().toLowerCase().replace(/[^a-z0-9]+/g, "-")}` as any,
+                  })
+                }
+                class="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all cursor-pointer flex items-center gap-2"
+              >
+                <BookOpen size={15} />
+                <span>Mulai Baca Offline</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportAll("sqlite")}
+                class="px-5 py-2.5 bg-[#10151f] hover:bg-[#1e2736] border border-blue-500/30 text-blue-300 hover:text-blue-200 font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center gap-2"
+              >
+                <Download size={15} />
+                <span>Export SQLite (.sqlite)</span>
+              </button>
+            </Show>
+            <button
+              onClick={() => navigate({ to: "/library" as any })}
+              class="px-5 py-2.5 bg-[#10151f] hover:bg-[#1e2736] border border-[#232d3f] text-[#cbd5e1] hover:text-white font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center gap-2"
+            >
+              <BookMarked size={15} />
+              <span>Buka Perpustakaan</span>
+            </button>
+            <Show when={uploadMode() === "cloud" && eligibility()?.isAdmin}>
               <button
                 onClick={() => navigate({ to: "/admin" as any })}
                 class="px-5 py-2.5 bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs rounded-xl shadow transition-all cursor-pointer flex items-center gap-2"
@@ -1171,7 +1456,7 @@ function UploadNovelPage() {
             </button>
             <button
               onClick={() => navigate({ to: "/" as any })}
-              class="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow transition-all cursor-pointer"
+              class="px-5 py-2.5 bg-transparent hover:bg-white/5 text-[#94a3b8] hover:text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
             >
               Kembali ke Beranda
             </button>
@@ -2473,6 +2758,24 @@ function UploadNovelPage() {
                   placeholder="Contoh: Lord of the Mysteries"
                   class="w-full bg-[#10151f] border border-[#232d3f] rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500"
                 />
+
+                <Show when={isCheckingTitle()}>
+                  <p class="text-[11px] text-[#94a3b8] flex items-center gap-1.5 pt-0.5">
+                    <span class="inline-block w-2.5 h-2.5 rounded-full border border-blue-400 border-t-transparent animate-spin" />
+                    <span>Memeriksa ketersediaan judul di sistem...</span>
+                  </p>
+                </Show>
+
+                <Show when={duplicateTitleWarning()}>
+                  <div class="mt-2 flex items-start gap-2.5 p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-300 text-xs">
+                    <AlertTriangle size={16} class="shrink-0 text-amber-400 mt-0.5" />
+                    <div class="space-y-0.5">
+                      <p class="font-bold text-amber-200">Judul Sudah Terdaftar (Duplikasi Terdeteksi)</p>
+                      <p class="text-amber-300/90 leading-relaxed">{duplicateTitleWarning()}</p>
+                      <p class="text-[11px] text-amber-400/80 font-medium">⚠️ Sesuai kebijakan sistem, proses upload akan otomatis dibatalkan jika menggunakan judul yang sama.</p>
+                    </div>
+                  </div>
+                </Show>
               </div>
 
               <div class="space-y-1.5">
@@ -2862,26 +3165,211 @@ function UploadNovelPage() {
               <span>Batal</span>
             </button>
 
-            <div class="flex items-center gap-3">
+            <div class="flex flex-col sm:flex-row items-end sm:items-center gap-3">
+              <Show when={!selectedFile() || !title().trim()}>
+                <div class="text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-lg flex items-center gap-1.5 shadow-sm">
+                  <AlertTriangle size={13} class="shrink-0 text-amber-400" />
+                  <span>
+                    {!selectedFile()
+                      ? "Pilih berkas (.txt / .epub) di Bagian 1 untuk mengaktifkan tombol"
+                      : "Isi Judul Novel di Bagian 3 untuk mengaktifkan tombol"}
+                  </span>
+                </div>
+              </Show>
+
               <button
                 type="submit"
                 disabled={isSubmitting() || !selectedFile() || !title().trim()}
-                class="px-7 py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg shadow-blue-500/25 transition-all flex items-center gap-2 cursor-pointer"
-              >
-                <Show when={isSubmitting()} fallback={<Send size={15} />}>
-                  <Loader2 size={15} class="animate-spin" />
-                </Show>
-                <span>
-                  {isSubmitting()
-                    ? "Mengunggah Novel..."
+                title={
+                  !selectedFile()
+                    ? "Pilih berkas naskah novel terlebih dahulu di Bagian 1"
+                    : !title().trim()
+                    ? "Judul novel wajib diisi di Bagian 3"
+                    : uploadMode() === "offline"
+                    ? "Simpan secara pribadi ke database SQLite lokal"
                     : eligibility()?.isAdmin
-                    ? "Terbitkan Novel Sekarang (Admin)"
-                    : "Kirim Novel untuk Moderasi Admin"}
-                </span>
+                    ? "Terbitkan novel langsung ke katalog publik (Akses Admin)"
+                    : "Kirim novel ke antrean moderasi kurasi katalog publik"
+                }
+                class={`px-7 py-3 rounded-xl disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg transition-all flex items-center gap-2 cursor-pointer ${
+                  uploadMode() === "offline"
+                    ? "bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 shadow-blue-500/25"
+                    : "bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 shadow-purple-500/25"
+                }`}
+              >
+                <Switch>
+                  <Match when={isSubmitting()}>
+                    <span class="inline-flex items-center gap-2">
+                      <Loader2 size={15} class="animate-spin" />
+                      <span>Menyimpan Novel...</span>
+                    </span>
+                  </Match>
+                  <Match when={uploadMode() === "offline"}>
+                    <span class="inline-flex items-center gap-2">
+                      <Database size={15} />
+                      <span>Simpan ke SQLite Lokal (Pribadi)</span>
+                    </span>
+                  </Match>
+                  <Match when={eligibility()?.isAdmin}>
+                    <span class="inline-flex items-center gap-2">
+                      <Send size={15} />
+                      <span>Terbitkan Novel Sekarang (Admin)</span>
+                    </span>
+                  </Match>
+                  <Match when={true}>
+                    <span class="inline-flex items-center gap-2">
+                      <Send size={15} />
+                      <span>Kirim Novel untuk Moderasi Admin</span>
+                    </span>
+                  </Match>
+                </Switch>
               </button>
             </div>
           </div>
         </form>
+      </Show>
+
+      {/* ========================================================================= */}
+      {/* MODAL: EXPORT SEMUA NOVEL (EXPORT ALL THE NOVEL)                          */}
+      {/* ========================================================================= */}
+      <Show when={isExportModalOpen()}>
+        <div class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div class="bg-[#161c27] border border-[#232d3f] rounded-2xl max-w-lg w-full p-6 space-y-6 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+            <div class="flex items-start justify-between border-b border-[#232d3f] pb-4">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 rounded-xl bg-blue-600/20 text-blue-400 border border-blue-500/30 flex items-center justify-center">
+                  <Download size={20} />
+                </div>
+                <div>
+                  <h3 class="text-base font-bold text-white">Export Seluruh Koleksi Novel</h3>
+                  <p class="text-xs text-[#94a3b8]">
+                    Unduh seluruh novel dan bab yang tersimpan di perangkat Anda.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsExportModalOpen(false)}
+                class="w-7 h-7 rounded-lg hover:bg-white/10 text-[#94a3b8] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Export Success Message */}
+            <Show when={exportToastMessage()}>
+              <div class="p-3 bg-emerald-500/15 border border-emerald-500/30 rounded-xl text-xs text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 size={16} class="text-emerald-400 shrink-0" />
+                <span>{exportToastMessage()}</span>
+              </div>
+            </Show>
+
+            {/* Export Formats */}
+            <div class="space-y-3">
+              {/* Option 1: SQLite Database */}
+              <div class="p-4 rounded-xl bg-[#10151f] border border-[#232d3f] hover:border-blue-500/40 transition-all flex items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-9 h-9 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center shrink-0">
+                    <Database size={18} />
+                  </div>
+                  <div>
+                    <h4 class="text-xs font-bold text-white flex items-center gap-1.5">
+                      <span>Database SQLite Murni (.sqlite)</span>
+                      <span class="text-[10px] px-1.5 py-0.2 bg-blue-500/20 text-blue-300 rounded font-mono">
+                        Rekomendasi
+                      </span>
+                    </h4>
+                    <p class="text-[11px] text-[#94a3b8] mt-0.5">
+                      Berkas biner SQLite 3 lengkap dengan tabel novel dan bab. Dapat dibuka di SQLite Browser.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportLoadingFormat() !== null}
+                  onClick={() => handleExportAll("sqlite")}
+                  class="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  <Show
+                    when={exportLoadingFormat() === "sqlite"}
+                    fallback={<Download size={13} />}
+                  >
+                    <Loader2 size={13} class="animate-spin" />
+                  </Show>
+                  <span>Unduh .sqlite</span>
+                </button>
+              </div>
+
+              {/* Option 2: Full ZIP Archive */}
+              <div class="p-4 rounded-xl bg-[#10151f] border border-[#232d3f] hover:border-indigo-500/40 transition-all flex items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-9 h-9 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center shrink-0">
+                    <FolderDown size={18} />
+                  </div>
+                  <div>
+                    <h4 class="text-xs font-bold text-white">Arsip Lengkap ZIP (.zip)</h4>
+                    <p class="text-[11px] text-[#94a3b8] mt-0.5">
+                      Berisi database .sqlite, berkas naskah .txt per bab, serta metadata.json dan manifest katalog.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportLoadingFormat() !== null}
+                  onClick={() => handleExportAll("zip")}
+                  class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  <Show
+                    when={exportLoadingFormat() === "zip"}
+                    fallback={<Download size={13} />}
+                  >
+                    <Loader2 size={13} class="animate-spin" />
+                  </Show>
+                  <span>Unduh .zip</span>
+                </button>
+              </div>
+
+              {/* Option 3: JSON Backup */}
+              <div class="p-4 rounded-xl bg-[#10151f] border border-[#232d3f] hover:border-purple-500/40 transition-all flex items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-9 h-9 rounded-lg bg-purple-500/10 text-purple-400 flex items-center justify-center shrink-0">
+                    <FileCode size={18} />
+                  </div>
+                  <div>
+                    <h4 class="text-xs font-bold text-white">Cadangan Format JSON (.json)</h4>
+                    <p class="text-[11px] text-[#94a3b8] mt-0.5">
+                      Berkas data JSON tunggal memuat seluruh struktur metadata novel dan array paragraf bab.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportLoadingFormat() !== null}
+                  onClick={() => handleExportAll("json")}
+                  class="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  <Show
+                    when={exportLoadingFormat() === "json"}
+                    fallback={<Download size={13} />}
+                  >
+                    <Loader2 size={13} class="animate-spin" />
+                  </Show>
+                  <span>Unduh .json</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setIsExportModalOpen(false)}
+                class="px-4 py-2 bg-[#10151f] hover:bg-white/10 border border-[#232d3f] text-[#cbd5e1] hover:text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
       </Show>
     </div>
   );

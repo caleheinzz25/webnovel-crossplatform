@@ -77,6 +77,22 @@ export async function getUserProfileApi(): Promise<UserProfile> {
             )
           );
 
+          // Sync cloud keys down to local storage if present in cloud profile
+          if (typeof localStorage !== "undefined") {
+            if (profile.gemini_api_key) {
+              localStorage.setItem("autheria_gemini_api_key", profile.gemini_api_key);
+            }
+            if (profile.deepseek_api_key) {
+              localStorage.setItem("autheria_deepseek_api_key", profile.deepseek_api_key);
+            }
+            if (profile.openrouter_api_key) {
+              localStorage.setItem("autheria_openrouter_api_key", profile.openrouter_api_key);
+            }
+            if (profile.ai_provider) {
+              localStorage.setItem("autheria_ai_provider", profile.ai_provider);
+            }
+          }
+
           return {
             username:
               profile.username ||
@@ -249,11 +265,25 @@ export async function updateUserAiSettingsApi(
 export async function updateUserProfileApi(
   username: string,
   bio: string,
-  openrouterApiKey?: string
+  openrouterApiKey?: string,
+  geminiApiKey?: string,
+  deepseekApiKey?: string,
+  avatar?: string
 ): Promise<UserProfile> {
-  const cleanKey = openrouterApiKey !== undefined ? openrouterApiKey.trim() : undefined;
-  if (cleanKey !== undefined && typeof localStorage !== "undefined") {
-    localStorage.setItem("autheria_openrouter_api_key", cleanKey);
+  const cleanOpenRouterKey = openrouterApiKey !== undefined ? openrouterApiKey.trim() : undefined;
+  const cleanGeminiKey = geminiApiKey !== undefined ? geminiApiKey.trim() : undefined;
+  const cleanDeepSeekKey = deepseekApiKey !== undefined ? deepseekApiKey.trim() : undefined;
+
+  if (typeof localStorage !== "undefined") {
+    if (cleanOpenRouterKey !== undefined) {
+      localStorage.setItem("autheria_openrouter_api_key", cleanOpenRouterKey);
+    }
+    if (cleanGeminiKey !== undefined) {
+      localStorage.setItem("autheria_gemini_api_key", cleanGeminiKey);
+    }
+    if (cleanDeepSeekKey !== undefined) {
+      localStorage.setItem("autheria_deepseek_api_key", cleanDeepSeekKey);
+    }
   }
 
   if (supabase) {
@@ -272,8 +302,17 @@ export async function updateUserProfileApi(
         bio,
         updated_at: new Date().toISOString(),
       };
-      if (cleanKey !== undefined) {
-        updateData.openrouter_api_key = cleanKey;
+      if (avatar) {
+        updateData.avatar = avatar;
+      }
+      if (cleanOpenRouterKey !== undefined) {
+        updateData.openrouter_api_key = cleanOpenRouterKey;
+      }
+      if (cleanGeminiKey !== undefined) {
+        updateData.gemini_api_key = cleanGeminiKey;
+      }
+      if (cleanDeepSeekKey !== undefined) {
+        updateData.deepseek_api_key = cleanDeepSeekKey;
       }
 
       let updateQuery = supabase.from("profiles").update(updateData);

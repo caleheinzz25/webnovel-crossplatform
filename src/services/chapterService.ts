@@ -1,6 +1,7 @@
 import { supabase } from "../lib/supabase";
 import type { ChapterContent, NovelUploadPayload } from "./types";
 import { formatCharactersCount } from "./novelService";
+import { getOfflineChapterContent, getOfflineChaptersList } from "./sqliteService";
 
 /**
  * Fetch chapter content by novelId and chapterNumber.
@@ -9,6 +10,12 @@ export async function getChapterContentApi(
   novelId: string,
   chapterNumber: number
 ): Promise<ChapterContent> {
+  // If offline SQLite novel, fetch directly from local SQLite
+  if (novelId.startsWith("offline-")) {
+    const offlineCh = await getOfflineChapterContent(novelId, chapterNumber);
+    if (offlineCh) return offlineCh;
+  }
+
   if (supabase) {
     try {
       const { data, error } = await supabase
@@ -36,6 +43,11 @@ export async function getChapterContentApi(
       console.warn("[getChapterContentApi] Supabase query failed, falling back:", e);
     }
   }
+
+  // Fallback to SQLite if available
+  const offlineFallback = await getOfflineChapterContent(novelId, chapterNumber);
+  if (offlineFallback) return offlineFallback;
+
   return {
     novelId,
     chapterNumber,
@@ -59,6 +71,11 @@ export async function getNovelChaptersListApi(
   novelId: string,
   totalCountFallback: number = 0
 ): Promise<ChapterListItem[]> {
+  if (novelId.startsWith("offline-")) {
+    const offlineList = await getOfflineChaptersList(novelId);
+    if (offlineList && offlineList.length > 0) return offlineList;
+  }
+
   if (supabase) {
     try {
       const { data, error } = await supabase
@@ -78,6 +95,9 @@ export async function getNovelChaptersListApi(
       console.warn("[getNovelChaptersListApi] Supabase query failed:", e);
     }
   }
+
+  const fallbackList = await getOfflineChaptersList(novelId);
+  if (fallbackList && fallbackList.length > 0) return fallbackList;
 
   // Fallback if not yet in database
   const count = Math.max(1, totalCountFallback || 1);
@@ -106,6 +126,7 @@ export async function publishNovelAndChaptersToDatabase(
     votes?: number;
     gender?: string;
     chapters: { title: string; content?: string; paragraphs?: string[]; subTitle?: string }[];
+    allowOverwrite?: boolean;
   },
   onProgress?: (status: { type: "info" | "success" | "warn" | "error"; message: string }) => void
 ): Promise<{ success: boolean; novelId: string; chaptersCount: number; error?: any }> {
@@ -129,6 +150,27 @@ export async function publishNovelAndChaptersToDatabase(
 
   if (!novelId) {
     novelId = `novel-${Date.now()}`;
+  }
+
+  // Check whether a novel with the same title or ID already exists in catalog
+  if (!novelPayload.allowOverwrite) {
+    try {
+      const cleanTitle = (novelPayload.title || "").trim();
+      const { data: existingNovel } = await supabase
+        .from("novels")
+        .select("id, title")
+        .or(`id.eq.${novelId},title.ilike.${cleanTitle}`)
+        .limit(1)
+        .maybeSingle();
+
+      if (existingNovel) {
+        const errMsg = `Upload dibatalkan: Novel dengan judul "${existingNovel.title}" sudah terdaftar di katalog (ID: ${existingNovel.id}).`;
+        onProgress?.({ type: "error", message: errMsg });
+        return { success: false, novelId: existingNovel.id, chaptersCount: 0, error: errMsg };
+      }
+    } catch (e) {
+      console.warn("[publishNovelAndChaptersToDatabase] Duplicate title check error:", e);
+    }
   }
 
   try {

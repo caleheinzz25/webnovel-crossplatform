@@ -39,3 +39,6 @@ export * from "./adminService";
 
 // AI translation integration
 export * from "./openrouter";
+
+// SQLite local private offline storage & export
+export * from "./sqliteService";

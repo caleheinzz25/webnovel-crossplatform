@@ -1,4 +1,6 @@
 import { Component, createSignal, Show, For } from "solid-js";
+import { createQuery } from "@tanstack/solid-query";
+import { getNovels } from "../services/api";
 import {
   Menu,
   Search,
@@ -11,6 +13,7 @@ import {
   Check,
   Sun,
   Moon,
+  BookOpen,
 } from "lucide-solid";
 import { Logo } from "./Logo";
 import { UserDropdown } from "./UserDropdown";
@@ -33,6 +36,33 @@ export const Header: Component<HeaderProps> = (props) => {
   const [searchQuery, setSearchQuery] = createSignal("");
   const [notificationsOpen, setNotificationsOpen] = createSignal(false);
   const [isLangOpen, setIsLangOpen] = createSignal(false);
+
+  const novelsQuery = createQuery(() => ({
+    queryKey: ["novels"],
+    queryFn: getNovels,
+  }));
+  const novels = () => novelsQuery.data || [];
+
+  const previewMatches = () => {
+    const q = searchQuery().trim().toLowerCase();
+    if (q.length < 2) return [];
+    return novels().filter((novel) => {
+      const matchTitle = (novel.title || "").toLowerCase().includes(q);
+      const matchRaw = (novel.rawTitle || "").toLowerCase().includes(q);
+      const author = typeof novel.author === "string" ? novel.author : (novel.author?.raw || novel.author?.pinyin || "");
+      const matchAuthor = author.toLowerCase().includes(q);
+      const matchGenre = (novel.tags || []).some((t) => t.toLowerCase().includes(q)) || (novel.genre || "").toLowerCase().includes(q);
+      return matchTitle || matchRaw || matchAuthor || matchGenre;
+    }).slice(0, 5);
+  };
+
+  const handleNavigateToSearch = () => {
+    const q = searchQuery().trim();
+    const path = q ? `/search?q=${encodeURIComponent(q)}` : "/search";
+    setIsSearchFocused(false);
+    if (props.onNavigate) props.onNavigate(path);
+    else window.location.href = path;
+  };
 
   const currentLang = () =>
     (typeof window !== "undefined" && localStorage.getItem("autheria_target_language")) || "id";
@@ -83,14 +113,15 @@ export const Header: Component<HeaderProps> = (props) => {
             />
             <input
               type="text"
-              placeholder="Search novels, authors..."
+              placeholder="Cari judul novel, pengarang, genre..."
               value={searchQuery()}
               onInput={(e) => setSearchQuery(e.currentTarget.value)}
               onFocus={() => setIsSearchFocused(true)}
-              onBlur={() => setTimeout(() => setIsSearchFocused(false), 200)}
+              onBlur={() => setTimeout(() => setIsSearchFocused(false), 250)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && props.onNavigate) {
-                  props.onNavigate("/search");
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleNavigateToSearch();
                 }
               }}
               class="w-full bg-[#161c27] text-xs text-[#e2e8f0] placeholder-[#64748b] pl-9 pr-8 py-2 rounded-md border border-[#232d3f] focus:outline-none focus:border-blue-500/80 focus:ring-1 focus:ring-blue-500/40 transition-all"
@@ -98,7 +129,7 @@ export const Header: Component<HeaderProps> = (props) => {
             <Show when={searchQuery().length > 0}>
               <button
                 onClick={() => setSearchQuery("")}
-                class="absolute right-2.5 text-[#64748b] hover:text-white p-0.5"
+                class="absolute right-2.5 text-[#64748b] hover:text-white p-0.5 cursor-pointer"
               >
                 <X size={13} />
               </button>
@@ -106,34 +137,65 @@ export const Header: Component<HeaderProps> = (props) => {
           </div>
 
           {/* Quick Search Preview dropdown */}
-          <Show when={isSearchFocused() && searchQuery().length > 1}>
+          <Show when={isSearchFocused() && searchQuery().trim().length > 1}>
             <div class="absolute top-full left-0 right-0 mt-1.5 bg-[#161c27] border border-[#232d3f] rounded-lg shadow-2xl p-2 z-50 text-xs">
-              <div class="text-[10px] uppercase font-bold text-[#64748b] px-2 py-1 flex items-center justify-between">
-                <span>Search Results: "{searchQuery()}"</span>
+              <div class="text-[10px] uppercase font-bold text-[#64748b] px-2 py-1 flex items-center justify-between border-b border-[#232d3f]/60 pb-1.5 mb-1">
+                <span>Hasil untuk "{searchQuery()}"</span>
                 <button
-                  onMouseDown={() => {
-                    if (props.onNavigate) props.onNavigate("/search");
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    handleNavigateToSearch();
                   }}
                   class="text-blue-400 hover:text-blue-300 font-semibold cursor-pointer"
                 >
-                  Advanced Search &gt;
+                  Pencarian Lanjutan &gt;
                 </button>
               </div>
-              <div class="space-y-1 mt-1">
-                <a
-                  href="#search-result-1"
-                  class="flex items-center justify-between p-2 rounded hover:bg-[#1f293b] text-[#cbd5e1] hover:text-white"
+
+              <div class="space-y-1">
+                <For
+                  each={previewMatches()}
+                  fallback={
+                    <div class="p-2.5 text-center text-[#94a3b8] text-xs">
+                      Tidak ada novel yang cocok langsung. Gunakan Pencarian Lanjutan.
+                    </div>
+                  }
                 >
-                  <span>The Pampered Heiress Takes on Hong Kong</span>
-                  <span class="text-[10px] text-blue-400">Completed</span>
-                </a>
-                <a
-                  href="#search-result-2"
-                  class="flex items-center justify-between p-2 rounded hover:bg-[#1f293b] text-[#cbd5e1] hover:text-white"
-                >
-                  <span>Where Are the Magical Relics?</span>
-                  <span class="text-[10px] text-emerald-400">Ongoing</span>
-                </a>
+                  {(novel) => (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setIsSearchFocused(false);
+                        const path = `/novel/${novel.id}`;
+                        if (props.onNavigate) props.onNavigate(path);
+                        else window.location.href = path;
+                      }}
+                      class="w-full flex items-center justify-between gap-2 p-2 rounded-lg hover:bg-[#1f293b] text-[#cbd5e1] hover:text-white text-left transition-colors cursor-pointer"
+                    >
+                      <div class="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={novel.cover}
+                          alt={novel.title}
+                          class="w-7 h-9 object-cover rounded shrink-0 border border-[#232d3f]"
+                        />
+                        <div class="min-w-0">
+                          <p class="font-bold text-xs truncate text-white">{novel.title}</p>
+                          <p class="text-[10px] text-[#64748b] truncate">
+                            {typeof novel.author === "string" ? novel.author : (novel.author?.raw || novel.author?.pinyin || "Autheria")}
+                          </p>
+                        </div>
+                      </div>
+                      <span class={`text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                        novel.status === "Completed"
+                          ? "bg-blue-500/15 text-blue-300 border border-blue-500/30"
+                          : "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                      }`}>
+                        {novel.status}
+                      </span>
+                    </button>
+                  )}
+                </For>
               </div>
             </div>
           </Show>
@@ -195,10 +257,8 @@ export const Header: Component<HeaderProps> = (props) => {
 
         {/* Search Icon button on mobile */}
         <button
-          onClick={() => {
-            if (props.onNavigate) props.onNavigate("/search");
-          }}
-          class="sm:hidden p-2 rounded-md text-[#94a3b8] hover:text-white hover:bg-[#1a2332] transition-colors"
+          onClick={handleNavigateToSearch}
+          class="sm:hidden p-2 rounded-md text-[#94a3b8] hover:text-white hover:bg-[#1a2332] transition-colors cursor-pointer"
         >
           <Search size={18} />
         </button>

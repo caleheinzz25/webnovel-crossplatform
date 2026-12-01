@@ -112,3 +112,12 @@ export interface UploadEligibility {
   lastUploadedAt?: string;
   message: string;
 }
+
+export interface NovelTitleCheckResult {
+  exists: boolean;
+  existingTitle?: string;
+  matchType?: "exact" | "case_insensitive" | "raw_title" | "slug";
+  source?: "catalog" | "submission" | "mock";
+  novelId?: string;
+  message?: string;
+}

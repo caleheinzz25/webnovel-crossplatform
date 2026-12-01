@@ -1,14 +1,30 @@
-import { describe, it, expect, afterAll } from "bun:test";
+import { describe, it, expect, afterAll, beforeAll } from "bun:test";
 import {
   submitNovelUploadApi,
   reviewNovelSubmissionApi,
   checkNovelUploadEligibilityApi,
+  checkNovelTitleExistsApi,
   NovelUploadPayload,
 } from "../src/services/api";
 import { supabase } from "../src/lib/supabase";
 
 describe("Novel Upload Validation & Edge Cases", () => {
   const createdIds: string[] = [];
+
+  beforeAll(async () => {
+    if (supabase) {
+      await supabase
+        .from("novel_submissions")
+        .delete()
+        .in("title", [
+          "Legend of the Azure Dragon",
+          "Simple Story",
+          "Empty Draft",
+          "No Cover Novel",
+          "The Alchemist of Silver Lake",
+        ]);
+    }
+  });
 
   afterAll(async () => {
     if (supabase && createdIds.length > 0) {
@@ -162,5 +178,66 @@ describe("Novel Upload Validation & Edge Cases", () => {
       await supabase.from("chapters").delete().eq("novel_id", novelId);
       await supabase.from("novels").delete().eq("id", novelId);
     }
+  });
+
+  it("should detect duplicate novel title via checkNovelTitleExistsApi", async () => {
+    // Check against known catalog novel
+    const res = await checkNovelTitleExistsApi("My Roommate Turned Into a Mermaid Girl?!");
+    expect(res.exists).toBe(true);
+    expect(res.existingTitle).toBeDefined();
+    expect(res.source).toBeDefined();
+
+    // Check case-insensitive match
+    const lowerRes = await checkNovelTitleExistsApi("my roommate turned into a mermaid girl?!");
+    expect(lowerRes.exists).toBe(true);
+
+    // Check non-existent title
+    const uniqueRes = await checkNovelTitleExistsApi(`Unique Novel Title ${Date.now()}`);
+    expect(uniqueRes.exists).toBe(false);
+  });
+
+  it("should cancel novel upload when title already exists in system", async () => {
+    const duplicatePayload: NovelUploadPayload = {
+      title: "My Roommate Turned Into a Mermaid Girl?!",
+      genre: "Fantasy",
+      tags: ["Romance"],
+      chaptersCount: 10,
+      wordsCount: 20000,
+      fileName: "duplicate.txt",
+      fileSize: 50000,
+    };
+
+    let errorThrown: any = null;
+    try {
+      await submitNovelUploadApi(duplicatePayload);
+    } catch (err: any) {
+      errorThrown = err;
+    }
+
+    expect(errorThrown).not.toBeNull();
+    expect(errorThrown.message).toContain("Upload dibatalkan");
+    expect(errorThrown.message).toContain("sudah terdaftar");
+  });
+
+  it("should cancel novel upload when case-insensitive title matches existing novel", async () => {
+    const lowerDuplicatePayload: NovelUploadPayload = {
+      title: "my roommate turned into a mermaid girl?!",
+      genre: "Fantasy",
+      tags: ["Romance"],
+      chaptersCount: 5,
+      wordsCount: 10000,
+      fileName: "lower_duplicate.txt",
+      fileSize: 25000,
+    };
+
+    let errorThrown: any = null;
+    try {
+      await submitNovelUploadApi(lowerDuplicatePayload);
+    } catch (err: any) {
+      errorThrown = err;
+    }
+
+    expect(errorThrown).not.toBeNull();
+    expect(errorThrown.message).toContain("Upload dibatalkan");
   });
 });

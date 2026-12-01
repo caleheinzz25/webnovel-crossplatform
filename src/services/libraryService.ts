@@ -50,6 +50,8 @@ async function getCurrentUserId(): Promise<string> {
  * Fetch all novels in user's library.
  */
 export async function getLibraryNovels(): Promise<LibraryNovel[]> {
+  let list: LibraryNovel[] = [];
+
   if (supabase) {
     try {
       const { data, error } = await supabase
@@ -58,7 +60,7 @@ export async function getLibraryNovels(): Promise<LibraryNovel[]> {
         .order("last_read_at", { ascending: false });
 
       if (!error && data) {
-        return data.map((row: any) => {
+        list = data.map((row: any) => {
           let ch = row.current_chapter || 1;
           if (typeof localStorage !== "undefined") {
             try {
@@ -88,21 +90,58 @@ export async function getLibraryNovels(): Promise<LibraryNovel[]> {
     }
   }
 
-  return safeInvoke("get_library_novels", undefined, () => {
-    return MOCK_LIBRARY_NOVELS.map((novel) => {
-      let ch = novel.currentChapter || 1;
-      if (typeof localStorage !== "undefined") {
-        try {
-          const saved = Number(localStorage.getItem("autheria_last_ch_" + novel.id));
-          if (saved && saved > 0) ch = Math.max(ch, saved);
-        } catch (_) {}
-      }
-      return {
-        ...novel,
-        currentChapter: ch,
-      };
+  if (!list || list.length === 0) {
+    list = safeInvoke("get_library_novels", undefined, () => {
+      return MOCK_LIBRARY_NOVELS.map((novel) => {
+        let ch = novel.currentChapter || 1;
+        if (typeof localStorage !== "undefined") {
+          try {
+            const saved = Number(localStorage.getItem("autheria_last_ch_" + novel.id));
+            if (saved && saved > 0) ch = Math.max(ch, saved);
+          } catch (_) {}
+        }
+        return {
+          ...novel,
+          currentChapter: ch,
+        };
+      });
     });
-  });
+  }
+
+  // Merge offline SQLite novels so user's private offline novels appear in their library
+  try {
+    const { getOfflineNovels } = await import("./sqliteService");
+    const offlineNovels = await getOfflineNovels();
+    if (offlineNovels && offlineNovels.length > 0) {
+      for (const off of offlineNovels) {
+        if (!list.some((n) => n.id === off.id)) {
+          let ch = 1;
+          let folder: any = "Reading";
+          if (typeof localStorage !== "undefined") {
+            try {
+              const saved = Number(localStorage.getItem("autheria_last_ch_" + off.id));
+              if (saved && saved > 0) ch = Math.max(ch, saved);
+              const savedFolder = localStorage.getItem("autheria_folder_" + off.id);
+              if (savedFolder) folder = savedFolder;
+            } catch (_) {}
+          }
+          list.push({
+            id: off.id,
+            title: off.title,
+            cover: off.cover,
+            rating: off.rating || 5.0,
+            lastReadAt: "Offline (SQLite)",
+            novelUpdated: "Offline Lokal",
+            currentChapter: ch,
+            totalChapters: off.chapters || 1,
+            folder: folder,
+          });
+        }
+      }
+    }
+  } catch (_) {}
+
+  return list;
 }
 
 /**
@@ -318,6 +357,32 @@ export async function updateLibraryFolderApi(
   novelId: string,
   folder: string
 ): Promise<LibraryNovel> {
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem("autheria_folder_" + novelId, folder);
+    } catch (_) {}
+  }
+
+  if (novelId.startsWith("offline-")) {
+    try {
+      const { getOfflineNovelDetail } = await import("./sqliteService");
+      const off = await getOfflineNovelDetail(novelId);
+      if (off) {
+        return {
+          id: off.id,
+          title: off.title,
+          cover: off.cover,
+          rating: off.rating || 5.0,
+          lastReadAt: "Offline (SQLite)",
+          novelUpdated: "Offline Lokal",
+          currentChapter: 1,
+          totalChapters: off.chapters || 1,
+          folder: folder as any,
+        };
+      }
+    } catch (_) {}
+  }
+
   if (supabase) {
     try {
       const { data, error } = await supabase
@@ -378,6 +443,17 @@ export async function updateLibraryFolderApi(
  * Remove a novel from the user's library.
  */
 export async function removeFromLibraryApi(novelId: string): Promise<boolean> {
+  if (novelId.startsWith("offline-")) {
+    try {
+      const { deleteOfflineNovel } = await import("./sqliteService");
+      await deleteOfflineNovel(novelId);
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem("autheria_folder_" + novelId);
+        localStorage.removeItem("autheria_last_ch_" + novelId);
+      }
+      return true;
+    } catch (_) {}
+  }
   if (supabase) {
     try {
       const { data: sessionData } = await supabase.auth.getSession();

@@ -76,4 +76,57 @@ describe("Library State & Folder Management", () => {
     const result = await removeFromLibraryApi("unadded-test-novel-xyz");
     expect(typeof result).toBe("boolean");
   }, 15000);
+
+  it("should display offline SQLite novels in library and allow reading progress and folder updates", async () => {
+    const { saveOfflineNovel } = await import("../src/services/sqliteService");
+    const novelPayload = {
+      title: "Novel Offline Eksklusif User " + Date.now(),
+      author: "Penulis Lokal",
+      synopsis: "Sinopsis novel offline yang tersimpan di SQLite lokal.",
+      cover: "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c",
+      genre: "Fantasy",
+      tags: ["Offline", "SQLite", "Private"],
+      status: "Ongoing" as const,
+      gender: "Male" as const,
+      chapters: [
+        {
+          chapterNumber: 1,
+          title: "Bab 1: Permulaan Rahasia",
+          content: "Ini adalah paragraf pertama bab satu rahasia.",
+        },
+        {
+          chapterNumber: 2,
+          title: "Bab 2: Petualangan Berlanjut",
+          content: "Ini adalah paragraf bab dua.",
+        },
+      ],
+    };
+
+    const saved = await saveOfflineNovel(novelPayload);
+    expect(saved.success).toBe(true);
+    expect(saved.novelId).toBeDefined();
+    expect(saved.novelId.startsWith("offline-")).toBe(true);
+
+    // 1. Should appear in library novels list
+    const library = await getLibraryNovels();
+    const offlineItem = library.find((n) => n.id === saved.novelId);
+    expect(offlineItem).toBeDefined();
+    expect(offlineItem?.title).toBe(novelPayload.title);
+    expect(offlineItem?.lastReadAt).toBe("Offline (SQLite)");
+
+    // 2. Should allow updating reading progress
+    const progressUpdated = await updateLibraryProgressApi(saved.novelId, 2);
+    expect(progressUpdated.currentChapter).toBe(2);
+
+    // 3. Should allow updating folder
+    const folderUpdated = await updateLibraryFolderApi(saved.novelId, "Completed");
+    expect(folderUpdated.folder).toBe("Completed");
+
+    // 4. Should remove cleanly from library and SQLite
+    const removed = await removeFromLibraryApi(saved.novelId);
+    expect(removed).toBe(true);
+
+    const afterRemove = await getLibraryNovels();
+    expect(afterRemove.find((n) => n.id === saved.novelId)).toBeUndefined();
+  }, 15000);
 });

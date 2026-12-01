@@ -2,7 +2,8 @@ import { supabase } from "../lib/supabase";
 import { safeInvoke } from "./databaseService";
 import { getUserProfileApi } from "./profileService";
 import { MOCK_NOVELS, RECENT_CHAPTERS, getNovelById } from "../data/mockNovels";
-import type { Novel, SearchFilterParams, RecentChapterItem } from "./types";
+import type { Novel, SearchFilterParams, RecentChapterItem, NovelTitleCheckResult } from "./types";
+import { getOfflineNovels, getOfflineNovelDetail, checkOfflineNovelTitleExists } from "./sqliteService";
 
 /**
  * Format total character or word counts into readable K/M notation.
@@ -69,9 +70,11 @@ export function mapDbNovelToNovel(row: any): Novel {
 }
 
 /**
- * Fetch list of all published novels sorted by rating.
+ * Fetch list of all published novels sorted by rating, merged with private SQLite offline novels.
  */
 export async function getNovels(): Promise<Novel[]> {
+  const offline = await getOfflineNovels().catch(() => []);
+  let catalog: Novel[] = [];
   if (supabase) {
     try {
       const { data, error } = await supabase
@@ -79,19 +82,27 @@ export async function getNovels(): Promise<Novel[]> {
         .select("*")
         .order("rating", { ascending: false });
       if (!error && data) {
-        return data.map(mapDbNovelToNovel);
+        catalog = data.map(mapDbNovelToNovel);
       }
     } catch (e) {
       console.warn("[getNovels] Supabase query failed, falling back:", e);
     }
   }
-  return safeInvoke("get_novels", undefined, () => [...MOCK_NOVELS]);
+  if (catalog.length === 0) {
+    catalog = await safeInvoke("get_novels", undefined, () => [...MOCK_NOVELS]);
+  }
+  return [...offline, ...catalog];
 }
 
 /**
- * Fetch detailed metadata of a specific novel by its ID.
+ * Fetch detailed metadata of a specific novel by its ID (checking SQLite offline first if prefixed).
  */
 export async function getNovelDetail(id: string): Promise<Novel> {
+  if (id.startsWith("offline-")) {
+    const offline = await getOfflineNovelDetail(id);
+    if (offline) return offline;
+  }
+
   if (supabase) {
     try {
       const { data, error } = await supabase
@@ -106,6 +117,10 @@ export async function getNovelDetail(id: string): Promise<Novel> {
       console.warn("[getNovelDetail] Supabase query failed, falling back:", e);
     }
   }
+
+  const fallbackOffline = await getOfflineNovelDetail(id);
+  if (fallbackOffline) return fallbackOffline;
+
   return safeInvoke("get_novel_by_id", { id }, () => getNovelById(id));
 }
 
@@ -186,6 +201,237 @@ export async function searchNovelsApi(params: SearchFilterParams): Promise<Novel
       });
     }
   );
+}
+
+const TRAD_TO_SIMP_MAP: Record<string, string> = {
+  變: "变", 從: "从", 師: "师", 裡: "里", 國: "国", 說: "说", 這: "这", 個: "个", 們: "们",
+  學: "学", 會: "会", 對: "对", 時: "时", 業: "业", 發: "发", 動: "动", 機: "机", 經: "经",
+  過: "过", 還: "还", 進: "进", 問: "问", 間: "间", 開: "开", 關: "关", 門: "门", 長: "长",
+  見: "见", 觀: "观", 覺: "觉", 讓: "让", 認: "认", 識: "识", 話: "话", 語: "语", 請: "请",
+  誰: "谁", 謝: "谢", 戀: "恋", 愛: "爱", 惡: "恶", 龍: "龙", 鳳: "凤", 劍: "剑", 靈: "灵",
+  聖: "圣", 戰: "战", 鬥: "斗", 殺: "杀", 兒: "儿", 媽: "妈", 爺: "爷", 總: "总", 醫: "医",
+  藥: "药", 書: "书", 畫: "画", 夢: "梦", 淚: "泪", 聽: "听", 寫: "写", 讀: "读", 買: "买",
+  賣: "卖", 錢: "钱", 億: "亿", 萬: "万", 兩: "两", 雙: "双", 單: "单", 體: "体", 頭: "头",
+  臉: "脸", 腳: "脚", 願: "愿", 給: "给", 網: "网", 線: "线", 紅: "红", 藍: "蓝", 綠: "绿",
+  黃: "黄", 銀: "银", 鐵: "铁", 鋼: "钢", 風: "风", 雲: "云", 電: "电", 聲: "声", 響: "响",
+  樂: "乐", 歡: "欢", 傷: "伤", 鹹: "咸", 醜: "丑", 壞: "坏", 舊: "旧", 錯: "错", 無: "无",
+  沒: "没", 與: "与", 為: "为", 雖: "虽", 卻: "却", 則: "则", 於: "于", 麼: "么", 嗎: "吗",
+  唄: "呗",
+};
+
+/**
+ * Normalize a novel title or raw title for strict deduplication:
+ * strips filename suffixes (_Unicode, 【...】, (...)), converts common Traditional CJK
+ * characters to Simplified, and removes punctuation/whitespace.
+ */
+export function normalizeTitleForDedup(input: string): string {
+  if (!input) return "";
+  let s = input
+    .trim()
+    .toLowerCase()
+    .replace(/_unicode\b/gi, "")
+    .replace(/【[^】]*】/g, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\(\s*\d+\s*\)\s*$/g, "")
+    .replace(/（[^）]*）/g, "");
+  s = s.replace(/[\u4e00-\u9fff]/g, (ch) => TRAD_TO_SIMP_MAP[ch] || ch);
+  return s.replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/**
+ * Check whether a novel with an identical or matching title already exists
+ * in the active novel catalog (Supabase novels table) or submissions queue.
+ * Performs case-insensitive trimmed matching, cross-checks title vs raw_title,
+ * normalized CJK/filename matching, and slug matching.
+ */
+export async function checkNovelTitleExistsApi(
+  title: string,
+  rawTitle?: string,
+  excludeNovelId?: string,
+  targetMode?: "cloud" | "offline"
+): Promise<NovelTitleCheckResult> {
+  const cleanTitle = (title || "").trim();
+  const cleanRaw = (rawTitle || "").trim();
+
+  if (!cleanTitle) {
+    return { exists: false };
+  }
+
+  const cleanTitleLower = cleanTitle.toLowerCase();
+  const cleanRawLower = cleanRaw.toLowerCase();
+  const normTitle = normalizeTitleForDedup(cleanTitle);
+  const normRaw = normalizeTitleForDedup(cleanRaw);
+  const slugId = cleanTitleLower.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+  // 1 & 2: Check Supabase catalog and submissions if target is cloud or unspecified
+  if (targetMode !== "offline" && supabase) {
+    try {
+      // Fetch id, title, raw_title from novels catalog for thorough cross & normalized dedup
+      const { data: allCatalogNovels, error: errCatalog } = await supabase
+        .from("novels")
+        .select("id, title, raw_title");
+
+      if (!errCatalog && allCatalogNovels && allCatalogNovels.length > 0) {
+        for (const n of allCatalogNovels) {
+          if (excludeNovelId && n.id === excludeNovelId) continue;
+          const nTitle = (n.title || "").trim();
+          const nRaw = (n.raw_title || "").trim();
+          const nTitleLower = nTitle.toLowerCase();
+          const nRawLower = nRaw.toLowerCase();
+          const nNormTitle = normalizeTitleForDedup(nTitle);
+          const nNormRaw = normalizeTitleForDedup(nRaw);
+
+          if (nTitleLower && nTitleLower === cleanTitleLower) {
+            return {
+              exists: true,
+              existingTitle: nTitle,
+              matchType: nTitle === cleanTitle ? "exact" : "case_insensitive",
+              source: "catalog",
+              novelId: n.id,
+              message: `Upload dibatalkan: Novel dengan judul "${nTitle}" sudah terdaftar di katalog Autheria.`,
+            };
+          }
+
+          if (slugId && n.id === slugId) {
+            return {
+              exists: true,
+              existingTitle: nTitle,
+              matchType: "slug",
+              source: "catalog",
+              novelId: n.id,
+              message: `Upload dibatalkan: Novel dengan judul serupa ("${nTitle}") sudah terdaftar di katalog.`,
+            };
+          }
+
+          if (cleanRawLower && nRawLower && nRawLower === cleanRawLower) {
+            return {
+              exists: true,
+              existingTitle: nTitle || nRaw,
+              matchType: "raw_title",
+              source: "catalog",
+              novelId: n.id,
+              message: `Upload dibatalkan: Novel dengan judul asli ("${nRaw}") sudah ada di katalog: "${nTitle}".`,
+            };
+          }
+
+          // Cross-check: new title matches existing raw_title OR new raw_title matches existing title
+          if (
+            (cleanRawLower && nTitleLower && cleanRawLower === nTitleLower) ||
+            (cleanTitleLower && nRawLower && cleanTitleLower === nRawLower)
+          ) {
+            return {
+              exists: true,
+              existingTitle: nTitle || nRaw,
+              matchType: "raw_title",
+              source: "catalog",
+              novelId: n.id,
+              message: `Upload dibatalkan: Novel "${nTitle}" sudah terdaftar di katalog dengan judul asli yang sama.`,
+            };
+          }
+
+          // Normalized matching (handles _Unicode, 【完结】, Simplified/Traditional CJK, punctuation)
+          if (
+            (normTitle && normTitle.length >= 2 && (normTitle === nNormTitle || (nNormRaw && normTitle === nNormRaw))) ||
+            (normRaw && normRaw.length >= 2 && (normRaw === nNormRaw || (nNormTitle && normRaw === nNormTitle)))
+          ) {
+            return {
+              exists: true,
+              existingTitle: nTitle || nRaw,
+              matchType: "raw_title",
+              source: "catalog",
+              novelId: n.id,
+              message: `Upload dibatalkan: Novel serupa ("${nTitle}") sudah terdaftar di katalog Autheria.`,
+            };
+          }
+        }
+      }
+
+      // 2. Check in Supabase "novel_submissions" table (active submissions not rejected)
+      const { data: activeSubs, error: errSub } = await supabase
+        .from("novel_submissions")
+        .select("id, title, raw_title, status")
+        .neq("status", "Rejected");
+
+      if (!errSub && activeSubs && activeSubs.length > 0) {
+        for (const s of activeSubs) {
+          if (excludeNovelId && s.id === excludeNovelId) continue;
+          const sTitle = (s.title || "").trim();
+          const sRaw = (s.raw_title || "").trim();
+          const sTitleLower = sTitle.toLowerCase();
+          const sRawLower = sRaw.toLowerCase();
+          const sNormTitle = normalizeTitleForDedup(sTitle);
+          const sNormRaw = normalizeTitleForDedup(sRaw);
+
+          const isMatch =
+            (sTitleLower && sTitleLower === cleanTitleLower) ||
+            (cleanRawLower && sRawLower && sRawLower === cleanRawLower) ||
+            (cleanRawLower && sTitleLower && cleanRawLower === sTitleLower) ||
+            (cleanTitleLower && sRawLower && cleanTitleLower === sRawLower) ||
+            (normTitle && normTitle.length >= 2 && (normTitle === sNormTitle || normTitle === sNormRaw)) ||
+            (normRaw && normRaw.length >= 2 && (normRaw === sNormRaw || normRaw === sNormTitle));
+
+          if (isMatch) {
+            return {
+              exists: true,
+              existingTitle: sTitle || sRaw,
+              matchType: sTitle === cleanTitle ? "exact" : "case_insensitive",
+              source: "submission",
+              novelId: s.id,
+              message: `Upload dibatalkan: Novel dengan judul "${sTitle || sRaw}" sudah ada di antrean unggahan (${s.status}).`,
+            };
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("[checkNovelTitleExistsApi] Supabase check error:", e);
+    }
+  }
+
+  // 3. Fallback check in MOCK_NOVELS (for offline/test environments if cloud mode)
+  if (targetMode !== "offline") {
+    const mockMatch = MOCK_NOVELS.find((n) => {
+      if (excludeNovelId && n.id === excludeNovelId) return false;
+      const nTitleLower = (n.title || "").trim().toLowerCase();
+      const nRawLower = (n.rawTitle || "").trim().toLowerCase();
+      const nSlug = nTitleLower.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+      if (nTitleLower === cleanTitleLower) return true;
+      if (slugId && nSlug === slugId) return true;
+      if (cleanRaw && nRawLower && nRawLower === cleanRaw.toLowerCase()) return true;
+      return false;
+    });
+
+    if (mockMatch) {
+      return {
+        exists: true,
+        existingTitle: mockMatch.title,
+        matchType: mockMatch.title === cleanTitle ? "exact" : "case_insensitive",
+        source: "mock",
+        novelId: mockMatch.id,
+        message: `Upload dibatalkan: Novel dengan judul "${mockMatch.title}" sudah terdaftar di katalog.`,
+      };
+    }
+  }
+
+  // 4. Check in local SQLite offline database (only if target is offline or unspecified)
+  if (targetMode !== "cloud") {
+    try {
+      const offlineCheck = await checkOfflineNovelTitleExists(cleanTitle, cleanRaw);
+      if (offlineCheck.exists) {
+        return {
+          exists: true,
+          existingTitle: offlineCheck.existingTitle,
+          matchType: "case_insensitive",
+          source: "mock",
+          message: `Upload dibatalkan: Novel dengan judul "${offlineCheck.existingTitle}" sudah ada di database SQLite lokal Anda.`,
+        };
+      }
+    } catch (e) {
+      console.warn("[checkNovelTitleExistsApi] SQLite offline check error:", e);
+    }
+  }
+
+  return { exists: false };
 }
 
 /**

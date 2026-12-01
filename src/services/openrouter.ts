@@ -4,6 +4,7 @@
  */
 
 import OpenAI from "openai";
+import { updateUserAiSettingsApi } from "./profileService";
 
 export interface NovelCharacter {
   name: string;
@@ -69,11 +70,17 @@ export function getSavedOpenRouterKey(): string {
   return localStorage.getItem(OPENROUTER_KEY_STORAGE) || "";
 }
 
-export function saveOpenRouterKey(key: string): void {
+export function saveOpenRouterKey(key: string, syncToCloud: boolean = true): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   const clean = key.trim();
   if (clean) localStorage.setItem(OPENROUTER_KEY_STORAGE, clean);
   else localStorage.removeItem(OPENROUTER_KEY_STORAGE);
+
+  if (syncToCloud) {
+    updateUserAiSettingsApi({ openrouterApiKey: clean }).catch((err) =>
+      console.warn("[saveOpenRouterKey] Cloud sync error:", err)
+    );
+  }
 }
 
 export function getSavedGeminiKey(): string {
@@ -81,11 +88,17 @@ export function getSavedGeminiKey(): string {
   return localStorage.getItem(GEMINI_KEY_STORAGE) || "";
 }
 
-export function saveGeminiKey(key: string): void {
+export function saveGeminiKey(key: string, syncToCloud: boolean = true): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   const clean = key.trim();
   if (clean) localStorage.setItem(GEMINI_KEY_STORAGE, clean);
   else localStorage.removeItem(GEMINI_KEY_STORAGE);
+
+  if (syncToCloud) {
+    updateUserAiSettingsApi({ geminiApiKey: clean }).catch((err) =>
+      console.warn("[saveGeminiKey] Cloud sync error:", err)
+    );
+  }
 }
 
 export function getSavedDeepSeekKey(): string {
@@ -93,11 +106,17 @@ export function getSavedDeepSeekKey(): string {
   return localStorage.getItem(DEEPSEEK_KEY_STORAGE) || "";
 }
 
-export function saveDeepSeekKey(key: string): void {
+export function saveDeepSeekKey(key: string, syncToCloud: boolean = true): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   const clean = key.trim();
   if (clean) localStorage.setItem(DEEPSEEK_KEY_STORAGE, clean);
   else localStorage.removeItem(DEEPSEEK_KEY_STORAGE);
+
+  if (syncToCloud) {
+    updateUserAiSettingsApi({ deepseekApiKey: clean }).catch((err) =>
+      console.warn("[saveDeepSeekKey] Cloud sync error:", err)
+    );
+  }
 }
 
 export function getSavedAiProvider(): AIProvider {
@@ -105,9 +124,15 @@ export function getSavedAiProvider(): AIProvider {
   return (localStorage.getItem(AI_PROVIDER_STORAGE) as AIProvider) || "gemini";
 }
 
-export function saveAiProvider(provider: AIProvider): void {
+export function saveAiProvider(provider: AIProvider, syncToCloud: boolean = true): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   localStorage.setItem(AI_PROVIDER_STORAGE, provider);
+
+  if (syncToCloud) {
+    updateUserAiSettingsApi({ provider }).catch((err) =>
+      console.warn("[saveAiProvider] Cloud sync error:", err)
+    );
+  }
 }
 
 export function getSavedOpenRouterModel(): string {

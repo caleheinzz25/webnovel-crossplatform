@@ -2,6 +2,7 @@ import { supabase } from "../lib/supabase";
 import type { UploadEligibility, NovelUploadPayload, NovelSubmission, UserProfile } from "./types";
 import { getUserProfileApi } from "./profileService";
 import { publishNovelAndChaptersToDatabase } from "./chapterService";
+import { checkNovelTitleExistsApi } from "./novelService";
 
 /**
  * Check whether current user is eligible to upload a novel.
@@ -70,6 +71,17 @@ export async function checkNovelUploadEligibilityApi(): Promise<UploadEligibilit
 export async function submitNovelUploadApi(
   payload: NovelUploadPayload
 ): Promise<NovelSubmission> {
+  // Check whether a novel with an identical title already exists; if found, cancel upload
+  const titleCheck = await checkNovelTitleExistsApi(payload.title, payload.rawTitle);
+  if (titleCheck.exists) {
+    throw new Error(
+      titleCheck.message ||
+        `Upload dibatalkan: Novel dengan judul "${titleCheck.existingTitle || payload.title}" sudah terdaftar di ${
+          titleCheck.source === "catalog" ? "katalog" : "antrean pengajuan"
+        }.`
+    );
+  }
+
   const profile = await getUserProfileApi();
   const isAdmin =
     profile.role.toLowerCase() === "admin" ||

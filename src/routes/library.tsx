@@ -36,7 +36,14 @@ import {
   Eye,
   CheckSquare,
   Square,
+  Download,
+  Database,
+  FolderDown,
+  FileCode,
+  Loader2,
+  CheckCircle2,
 } from "lucide-solid";
+import { downloadAllNovelsExport } from "../services/api";
 
 import { LoadingModal } from "../components/LoadingModal";
 
@@ -118,9 +125,9 @@ function LibraryComponent() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  // Navigation tab: Library | Updates | History | Followed Folders
+  // Navigation tab: Library | Offline (SQLite) | Updates | History | Followed Folders
   const [activeMainTab, setActiveMainTab] = createSignal<
-    "Library" | "Updates" | "History" | "Followed Folders"
+    "Library" | "Offline" | "Updates" | "History" | "Followed Folders"
   >("Library");
 
   // Sub-folder filter: "All" | "Reading" | "Read Later" | "Completed" | "Trash" | Custom
@@ -145,6 +152,28 @@ function LibraryComponent() {
   // Novel action modal (for individual novel management)
   const [selectedNovelForAction, setSelectedNovelForAction] = createSignal<LibraryNovel | null>(null);
 
+  // Export all novels modal state
+  const [isExportModalOpen, setIsExportModalOpen] = createSignal(false);
+  const [exportLoadingFormat, setExportLoadingFormat] = createSignal<string | null>(null);
+  const [exportToastMessage, setExportToastMessage] = createSignal<string | null>(null);
+
+  const handleExportAll = async (format: "sqlite" | "zip" | "json") => {
+    setExportLoadingFormat(format);
+    try {
+      const res = await downloadAllNovelsExport(format);
+      if (res.success) {
+        setExportToastMessage(res.message);
+        setTimeout(() => setExportToastMessage(null), 4000);
+      } else {
+        alert(res.message);
+      }
+    } catch (e: any) {
+      alert("Gagal melakukan export: " + (e?.message || e));
+    } finally {
+      setExportLoadingFormat(null);
+    }
+  };
+
   // Batch selection mode
   const [isBatchMode, setIsBatchMode] = createSignal(false);
   const [selectedNovelIds, setSelectedNovelIds] = createSignal<string[]>([]);
@@ -157,13 +186,60 @@ function LibraryComponent() {
   // History state: track cleared history state
   const [isHistoryCleared, setIsHistoryCleared] = createSignal(false);
 
-  // TanStack Query for library novels
+  // TanStack Query for library novels (Supabase + fallback)
   const libraryQuery = createQuery(() => ({
     queryKey: ["libraryNovels"],
     queryFn: getLibraryNovels,
   }));
 
   const novels = () => libraryQuery.data || [];
+
+  // TanStack Query specifically for local SQLite offline novels
+  const offlineQuery = createQuery(() => ({
+    queryKey: ["offlineNovelsList"],
+    queryFn: async () => {
+      const { getOfflineNovels } = await import("../services/sqliteService");
+      return getOfflineNovels();
+    },
+  }));
+
+  const offlineNovels = () => offlineQuery.data || [];
+  const [offlineSearch, setOfflineSearch] = createSignal("");
+
+  const filteredOfflineNovels = createMemo(() => {
+    const q = offlineSearch().trim().toLowerCase();
+    if (!q) return offlineNovels();
+    return offlineNovels().filter(
+      (n) =>
+        n.title.toLowerCase().includes(q) ||
+        (n.author && n.author.toLowerCase().includes(q)) ||
+        (n.genre && n.genre.toLowerCase().includes(q))
+    );
+  });
+
+  const totalOfflineChapters = createMemo(() => {
+    return offlineNovels().reduce((acc, n) => acc + (n.chapters || 0), 0);
+  });
+
+  const handleDeleteOfflineNovel = async (novelId: string, title: string) => {
+    if (confirm(`Hapus novel offline "${title}" dari database SQLite perangkat Anda?`)) {
+      try {
+        const { deleteOfflineNovel } = await import("../services/sqliteService");
+        await deleteOfflineNovel(novelId);
+        queryClient.invalidateQueries({ queryKey: ["offlineNovelsList"] });
+        queryClient.invalidateQueries({ queryKey: ["libraryNovels"] });
+      } catch (e: any) {
+        alert("Gagal menghapus: " + (e?.message || e));
+      }
+    }
+  };
+
+  // Distinct online novels list (separate from offline-only SQLite novels)
+  const onlineNovels = createMemo(() => {
+    return novels().filter(
+      (n) => !n.id.startsWith("offline-") && (!n.lastReadAt || !n.lastReadAt.includes("Offline"))
+    );
+  });
 
   // Load custom folders & followed collections on mount
   onMount(() => {
@@ -221,6 +297,7 @@ function LibraryComponent() {
       "Read Later": 0,
       Completed: 0,
       Trash: 0,
+      Offline: list.filter((n) => n.id.startsWith("offline-") || n.folder === "Offline" || (n.lastReadAt && n.lastReadAt.includes("Offline"))).length,
     };
     for (const f of customFolders()) {
       counts[f] = 0;
@@ -261,12 +338,17 @@ function LibraryComponent() {
 
   // Filtered & Sorted Novels for Main Library Tab
   const filteredNovels = createMemo(() => {
-    let list = novels();
-
-    // 1. Folder filter
-    if (activeFolder() !== "All") {
-      list = list.filter((n) => n.folder === activeFolder());
-    }
+    let list =
+      activeFolder() === "All"
+        ? onlineNovels()
+        : activeFolder() === "Offline"
+        ? novels().filter(
+            (n) =>
+              n.id.startsWith("offline-") ||
+              n.folder === "Offline" ||
+              (n.lastReadAt && n.lastReadAt.includes("Offline"))
+          )
+        : onlineNovels().filter((n) => n.folder === activeFolder());
 
     // 2. Search query filter
     const query = searchQuery().trim().toLowerCase();
@@ -508,7 +590,16 @@ function LibraryComponent() {
           </div>
 
           {/* Quick Actions */}
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={() => setIsExportModalOpen(true)}
+              class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#10151f] hover:bg-[#1a2332] border border-[#232d3f] hover:border-blue-500/50 text-[#cbd5e1] hover:text-white transition-all cursor-pointer shadow-xs"
+              title="Unduh seluruh koleksi novel dalam format SQLite (.sqlite), ZIP (.zip), atau JSON"
+            >
+              <Download size={14} class="text-blue-400" />
+              <span>Export Semua Novel</span>
+            </button>
+
             <button
               onClick={() => {
                 setIsBatchMode(!isBatchMode());
@@ -580,21 +671,39 @@ function LibraryComponent() {
 
       {/* 2. Main Container Card */}
       <div class="bg-[#151c27] border border-[#232d3f] rounded-2xl p-4 sm:p-6 shadow-sm space-y-5">
-        {/* Main Navigation Tabs: Library | 🔥 Updates | History | Followed Folders */}
-        <div class="flex items-center justify-around sm:justify-center sm:gap-10 border-b border-[#232d3f] pb-3 text-xs sm:text-sm font-semibold text-[#94a3b8]">
+        {/* Main Navigation Tabs: Library | 💽 Offline / Unduhan | 🔥 Updates | History | Followed Folders */}
+        <div class="flex items-center justify-around sm:justify-center sm:gap-8 border-b border-[#232d3f] pb-3 text-xs sm:text-sm font-semibold text-[#94a3b8] overflow-x-auto">
           <button
             onClick={() => setActiveMainTab("Library")}
-            class={`relative pb-2.5 transition-colors cursor-pointer flex items-center gap-1.5 ${
+            class={`relative pb-2.5 transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 ${
               activeMainTab() === "Library" ? "text-white font-bold" : "hover:text-[#cbd5e1]"
             }`}
           >
             <BookOpen size={16} class={activeMainTab() === "Library" ? "text-blue-400" : ""} />
             <span>Library</span>
             <span class="text-[10px] px-1.5 py-0.2 rounded-full bg-[#1e293b] text-[#94a3b8]">
-              {novels().length}
+              {onlineNovels().length}
             </span>
             {activeMainTab() === "Library" && (
               <span class="absolute bottom-[-13px] left-0 right-0 h-0.5 bg-blue-500 rounded-full" />
+            )}
+          </button>
+
+          <button
+            onClick={() => setActiveMainTab("Offline")}
+            class={`relative pb-2.5 transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 ${
+              activeMainTab() === "Offline" ? "text-emerald-400 font-bold" : "hover:text-[#cbd5e1]"
+            }`}
+          >
+            <Database size={16} class={activeMainTab() === "Offline" ? "text-emerald-400" : "text-emerald-500/70"} />
+            <span>Offline (SQLite)</span>
+            <Show when={offlineNovels().length > 0}>
+              <span class="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30">
+                {offlineNovels().length}
+              </span>
+            </Show>
+            {activeMainTab() === "Offline" && (
+              <span class="absolute bottom-[-13px] left-0 right-0 h-0.5 bg-emerald-500 rounded-full" />
             )}
           </button>
 
@@ -683,6 +792,22 @@ function LibraryComponent() {
               <span>Reading</span>
               <span class="text-[10px] px-1.5 py-0.2 rounded-full bg-blue-950/60 text-blue-300 border border-blue-800/40">
                 {folderCounts().Reading || 0}
+              </span>
+            </button>
+
+            {/* Offline (SQLite) */}
+            <button
+              onClick={() => setActiveFolder("Offline")}
+              class={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                activeFolder() === "Offline"
+                  ? "bg-[#1c283c] border-emerald-500/60 text-white font-bold shadow-xs"
+                  : "bg-[#10151f] border-[#232d3f] text-[#94a3b8] hover:text-white"
+              }`}
+            >
+              <Database size={13} class="text-emerald-400" />
+              <span>Offline (SQLite)</span>
+              <span class="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-950/60 text-emerald-300 border border-emerald-800/40 font-mono">
+                {folderCounts().Offline || 0}
               </span>
             </button>
 
@@ -1042,6 +1167,15 @@ function LibraryComponent() {
                               </h3>
                             </div>
 
+                            <Show when={novel.id.startsWith("offline-") || (novel.lastReadAt && novel.lastReadAt.includes("Offline"))}>
+                              <div class="mt-1">
+                                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                  <Database size={10} />
+                                  <span>Offline (SQLite)</span>
+                                </span>
+                              </div>
+                            </Show>
+
                             <div class="mt-2 space-y-0.5 text-[11px] text-[#8e9bb0]">
                               <p class="flex items-center gap-1">
                                 <Clock size={11} class="text-slate-500" />
@@ -1104,6 +1238,210 @@ function LibraryComponent() {
                   );
                 }}
               </For>
+            </Show>
+          </div>
+        </Show>
+
+        {/* ========================================================
+            TAB: OFFLINE (SQLITE LOCAL DATABASE & DOWNLOADS)
+           ======================================================== */}
+        <Show when={activeMainTab() === "Offline"}>
+          <div class="space-y-6 animate-fade-in">
+            {/* Offline SQLite Hero Vault Banner */}
+            <div class="bg-gradient-to-r from-[#0d281e] via-[#11221b] to-[#161c27] border border-emerald-500/30 rounded-2xl p-5 sm:p-6 shadow-xl relative overflow-hidden">
+              <div class="absolute -right-8 -top-8 w-40 h-40 bg-emerald-500/10 rounded-full blur-2xl pointer-events-none" />
+              
+              <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 relative z-10">
+                <div class="space-y-1.5">
+                  <div class="flex items-center gap-2">
+                    <span class="p-2 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                      <Database size={20} />
+                    </span>
+                    <div>
+                      <h2 class="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                        <span>Penyimpanan Offline SQLite</span>
+                        <span class="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                          Lokal &amp; Privat
+                        </span>
+                      </h2>
+                      <p class="text-xs text-[#94a3b8]">
+                        Novel dan bab di bawah ini tersimpan secara fisik di database SQLite WebAssembly perangkat Anda.
+                        Dapat dibaca tanpa internet, tidak masuk katalog cloud, dan hanya Anda yang memiliki akses.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Quick Action Buttons */}
+                <div class="flex items-center gap-2 flex-wrap">
+                  <button
+                    onClick={() => navigate({ to: "/upload" as any, search: { mode: "offline" } as any })}
+                    class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-lg shadow-emerald-600/20 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FolderPlus size={14} />
+                    <span>Upload Novel Offline</span>
+                  </button>
+
+                  <button
+                    onClick={() => setIsExportModalOpen(true)}
+                    class="px-3.5 py-2 rounded-xl bg-[#10151f] hover:bg-[#1c283c] border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer"
+                    title="Export semua novel offline ke berkas .sqlite atau .zip"
+                  >
+                    <Download size={14} />
+                    <span>Export SQLite</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Stats Bar */}
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5 pt-4 border-t border-emerald-500/20 text-xs">
+                <div class="bg-black/30 rounded-xl p-2.5 border border-emerald-500/20">
+                  <span class="text-[10px] text-emerald-400/80 uppercase font-bold tracking-wider block">Novel Tersimpan</span>
+                  <span class="text-lg font-bold text-white font-mono">{offlineNovels().length}</span>
+                </div>
+                <div class="bg-black/30 rounded-xl p-2.5 border border-emerald-500/20">
+                  <span class="text-[10px] text-emerald-400/80 uppercase font-bold tracking-wider block">Total Bab Offline</span>
+                  <span class="text-lg font-bold text-white font-mono">{totalOfflineChapters()}</span>
+                </div>
+                <div class="bg-black/30 rounded-xl p-2.5 border border-emerald-500/20">
+                  <span class="text-[10px] text-emerald-400/80 uppercase font-bold tracking-wider block">Status Mesin</span>
+                  <span class="text-xs font-bold text-emerald-400 flex items-center gap-1 mt-1">
+                    <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    <span>SQLite 3 (WASM)</span>
+                  </span>
+                </div>
+                <div class="bg-black/30 rounded-xl p-2.5 border border-emerald-500/20">
+                  <span class="text-[10px] text-emerald-400/80 uppercase font-bold tracking-wider block">Akses Jaringan</span>
+                  <span class="text-xs font-bold text-emerald-400 mt-1 block">100% Offline Ready</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Offline Search & Count Bar */}
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#111722] border border-[#232d3f] rounded-xl p-3">
+              <div class="relative flex-1 max-w-md">
+                <Search size={14} class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Cari novel offline berdasarkan judul, penulis, atau genre..."
+                  value={offlineSearch()}
+                  onInput={(e) => setOfflineSearch(e.currentTarget.value)}
+                  class="w-full bg-[#161c27] border border-[#232d3f] rounded-lg pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <span class="text-xs text-[#94a3b8] font-medium">
+                Menampilkan <strong class="text-white">{filteredOfflineNovels().length}</strong> dari {offlineNovels().length} novel offline
+              </span>
+            </div>
+
+            {/* Offline Novels Grid */}
+            <Show
+              when={filteredOfflineNovels().length > 0}
+              fallback={
+                <div class="text-center py-16 bg-[#111722] border border-[#232d3f] rounded-2xl p-8 space-y-4">
+                  <div class="w-16 h-16 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto text-emerald-400">
+                    <Database size={28} />
+                  </div>
+                  <div class="space-y-1">
+                    <h3 class="text-base font-bold text-white">Belum Ada Novel di SQLite Lokal</h3>
+                    <p class="text-xs text-slate-400 max-w-md mx-auto">
+                      Anda belum mengunggah novel dengan mode "Simpan Offline (SQLite Lokal)". Novel yang disimpan offline tidak akan diunggah ke cloud dan siap dibaca kapan saja tanpa kuota.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => navigate({ to: "/upload" as any, search: { mode: "offline" } as any })}
+                    class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-lg shadow-emerald-600/20 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FolderPlus size={14} />
+                    <span>Upload Novel Offline Pertama</span>
+                  </button>
+                </div>
+              }
+            >
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <For each={filteredOfflineNovels()}>
+                  {(novel) => {
+                    const lastCh = () => {
+                      if (typeof localStorage !== "undefined") {
+                        const saved = Number(localStorage.getItem("autheria_last_ch_" + novel.id));
+                        if (saved && saved > 0) return saved;
+                      }
+                      return 1;
+                    };
+
+                    return (
+                      <div class="bg-[#111722] border border-[#232d3f] hover:border-emerald-500/40 rounded-xl p-4 flex gap-4 transition-all shadow-sm">
+                        {/* Cover */}
+                        <div
+                          onClick={() => navigate({ to: `/read/${novel.id}` as any, search: { ch: lastCh() } as any })}
+                          class="w-24 h-32 shrink-0 rounded-lg overflow-hidden bg-[#1e293b] border border-[#263346] shadow-md cursor-pointer group relative"
+                        >
+                          <img
+                            src={novel.cover}
+                            alt={novel.title}
+                            class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                          <div class="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                            <BookOpen size={20} class="text-white drop-shadow" />
+                          </div>
+                          <span class="absolute top-1 left-1 bg-emerald-950/80 backdrop-blur-xs text-[9px] text-emerald-400 font-bold px-1 rounded border border-emerald-500/40">
+                            SQLite
+                          </span>
+                        </div>
+
+                        {/* Info */}
+                        <div class="flex-1 flex flex-col justify-between min-w-0">
+                          <div class="space-y-1">
+                            <h4
+                              onClick={() => navigate({ to: `/novel/${novel.id}` as any })}
+                              class="text-sm font-bold text-white hover:text-emerald-400 cursor-pointer line-clamp-2 leading-snug"
+                            >
+                              {novel.title}
+                            </h4>
+                            <p class="text-[11px] text-[#94a3b8] flex items-center gap-1">
+                              <span>Penulis: {novel.author || "Penulis Lokal"}</span>
+                              <span>•</span>
+                              <span>{novel.genre || "Web Novel"}</span>
+                            </p>
+                            <p class="text-[11px] text-emerald-400/90 font-medium flex items-center gap-1">
+                              <CheckCircle2 size={11} />
+                              <span>{novel.chapters || 1} Bab tersimpan offline di SQLite</span>
+                            </p>
+                          </div>
+
+                          {/* Actions */}
+                          <div class="flex items-center gap-2 pt-2 border-t border-[#1e293b] mt-2">
+                            <button
+                              onClick={() => navigate({ to: `/read/${novel.id}` as any, search: { ch: lastCh() } as any })}
+                              class="flex-1 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                            >
+                              <BookOpen size={13} />
+                              <span>Baca (Bab {lastCh()})</span>
+                            </button>
+
+                            <button
+                              onClick={() => navigate({ to: `/novel/${novel.id}` as any })}
+                              class="py-1.5 px-2.5 rounded-lg bg-[#161c27] hover:bg-[#1f2937] text-slate-300 border border-[#232d3f] text-xs font-semibold transition-colors cursor-pointer"
+                              title="Lihat Daftar Isi Bab Lengkap"
+                            >
+                              Daftar Isi
+                            </button>
+
+                            <button
+                              onClick={() => handleDeleteOfflineNovel(novel.id, novel.title)}
+                              class="py-1.5 px-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-xs font-semibold transition-colors cursor-pointer"
+                              title="Hapus novel dari database SQLite"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
             </Show>
           </div>
         </Show>
@@ -1689,6 +2027,149 @@ function LibraryComponent() {
             </div>
           </div>
         )}
+      </Show>
+
+      {/* ========================================================================= */}
+      {/* MODAL: EXPORT SEMUA NOVEL (EXPORT ALL THE NOVEL)                          */}
+      {/* ========================================================================= */}
+      <Show when={isExportModalOpen()}>
+        <div class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div class="bg-[#161c27] border border-[#232d3f] rounded-2xl max-w-lg w-full p-6 space-y-6 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+            <div class="flex items-start justify-between border-b border-[#232d3f] pb-4">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 rounded-xl bg-blue-600/20 text-blue-400 border border-blue-500/30 flex items-center justify-center">
+                  <Download size={20} />
+                </div>
+                <div>
+                  <h3 class="text-base font-bold text-white">Export Seluruh Koleksi Novel</h3>
+                  <p class="text-xs text-[#94a3b8]">
+                    Unduh seluruh novel dan bab yang tersimpan di perangkat Anda.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsExportModalOpen(false)}
+                class="w-7 h-7 rounded-lg hover:bg-white/10 text-[#94a3b8] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Export Success Message */}
+            <Show when={exportToastMessage()}>
+              <div class="p-3 bg-emerald-500/15 border border-emerald-500/30 rounded-xl text-xs text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 size={16} class="text-emerald-400 shrink-0" />
+                <span>{exportToastMessage()}</span>
+              </div>
+            </Show>
+
+            {/* Export Formats */}
+            <div class="space-y-3">
+              {/* Option 1: SQLite Database */}
+              <div class="p-4 rounded-xl bg-[#10151f] border border-[#232d3f] hover:border-blue-500/40 transition-all flex items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-9 h-9 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center shrink-0">
+                    <Database size={18} />
+                  </div>
+                  <div>
+                    <h4 class="text-xs font-bold text-white flex items-center gap-1.5">
+                      <span>Database SQLite Murni (.sqlite)</span>
+                      <span class="text-[10px] px-1.5 py-0.2 bg-blue-500/20 text-blue-300 rounded font-mono">
+                        Rekomendasi
+                      </span>
+                    </h4>
+                    <p class="text-[11px] text-[#94a3b8] mt-0.5">
+                      Berkas biner SQLite 3 lengkap dengan tabel novel dan bab. Dapat dibuka di SQLite Browser.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportLoadingFormat() !== null}
+                  onClick={() => handleExportAll("sqlite")}
+                  class="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  <Show
+                    when={exportLoadingFormat() === "sqlite"}
+                    fallback={<Download size={13} />}
+                  >
+                    <Loader2 size={13} class="animate-spin" />
+                  </Show>
+                  <span>Unduh .sqlite</span>
+                </button>
+              </div>
+
+              {/* Option 2: Full ZIP Archive */}
+              <div class="p-4 rounded-xl bg-[#10151f] border border-[#232d3f] hover:border-indigo-500/40 transition-all flex items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-9 h-9 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center shrink-0">
+                    <FolderDown size={18} />
+                  </div>
+                  <div>
+                    <h4 class="text-xs font-bold text-white">Arsip Lengkap ZIP (.zip)</h4>
+                    <p class="text-[11px] text-[#94a3b8] mt-0.5">
+                      Berisi database .sqlite, berkas naskah .txt per bab, serta metadata.json dan manifest katalog.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportLoadingFormat() !== null}
+                  onClick={() => handleExportAll("zip")}
+                  class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  <Show
+                    when={exportLoadingFormat() === "zip"}
+                    fallback={<Download size={13} />}
+                  >
+                    <Loader2 size={13} class="animate-spin" />
+                  </Show>
+                  <span>Unduh .zip</span>
+                </button>
+              </div>
+
+              {/* Option 3: JSON Backup */}
+              <div class="p-4 rounded-xl bg-[#10151f] border border-[#232d3f] hover:border-purple-500/40 transition-all flex items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-9 h-9 rounded-lg bg-purple-500/10 text-purple-400 flex items-center justify-center shrink-0">
+                    <FileCode size={18} />
+                  </div>
+                  <div>
+                    <h4 class="text-xs font-bold text-white">Cadangan Format JSON (.json)</h4>
+                    <p class="text-[11px] text-[#94a3b8] mt-0.5">
+                      Berkas data JSON tunggal memuat seluruh struktur metadata novel dan array paragraf bab.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={exportLoadingFormat() !== null}
+                  onClick={() => handleExportAll("json")}
+                  class="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  <Show
+                    when={exportLoadingFormat() === "json"}
+                    fallback={<Download size={13} />}
+                  >
+                    <Loader2 size={13} class="animate-spin" />
+                  </Show>
+                  <span>Unduh .json</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setIsExportModalOpen(false)}
+                class="px-4 py-2 bg-[#10151f] hover:bg-white/10 border border-[#232d3f] text-[#cbd5e1] hover:text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
       </Show>
     </div>
   );

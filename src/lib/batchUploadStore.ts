@@ -5,7 +5,8 @@ import {
   parseExtractedNovelFile,
   analyzeBatchNovelWithAI,
 } from "./batchArchiveProcessor";
-import { publishNovelAndChaptersToDatabase } from "../services/api";
+import { publishNovelAndChaptersToDatabase, checkNovelTitleExistsApi } from "../services/api";
+import { normalizeTitleForDedup } from "../services/novelService";
 import {
   AIProvider,
   getSavedAiProvider,
@@ -368,12 +369,28 @@ export async function startBatchImport() {
   addTerminalLog("DB", `Memulai proses impor batch untuk ${list.length} novel ke database Supabase...`, "info");
 
   let successSoFar = 0;
+  const seenInBatch = new Set<string>();
 
   for (let i = 0; i < list.length; i++) {
     const novel = list[i];
     if (novel.status === "success") {
       successSoFar++;
       setCompletedCount(successSoFar);
+      const tNorm = normalizeTitleForDedup(novel.title);
+      const rNorm = normalizeTitleForDedup(novel.rawTitle || "");
+      if (tNorm) seenInBatch.add(tNorm);
+      if (rNorm) seenInBatch.add(rNorm);
+      continue;
+    }
+
+    const curTitleNorm = normalizeTitleForDedup(novel.title);
+    const curRawNorm = normalizeTitleForDedup(novel.rawTitle || "");
+    if ((curTitleNorm && seenInBatch.has(curTitleNorm)) || (curRawNorm && seenInBatch.has(curRawNorm))) {
+      const errMsg = `Upload dibatalkan: Duplikat dalam batch yang sama ("${novel.title}").`;
+      addTerminalLog("WARN", `[${novel.title}] DIBATALKAN: Duplikat dari novel lain di batch yang sama.`, "warn");
+      setNovelsQueue((prev) =>
+        prev.map((item, idx) => (idx === i ? { ...item, status: "error", errorMessage: errMsg } : item))
+      );
       continue;
     }
 
@@ -382,6 +399,33 @@ export async function startBatchImport() {
     );
 
     addTerminalLog("DB", `[${i + 1}/${list.length}] Memproses novel "${novel.title}" (${novel.chaptersCount} bab)...`, "info");
+
+    // Lakukan pencarian judul sebelum upload; jika ada judul yang sama maka batalkan upload
+    const titleCheck = await checkNovelTitleExistsApi(novel.title.trim(), novel.rawTitle?.trim(), undefined, "cloud");
+    if (titleCheck.exists) {
+      const errMsg = `Upload dibatalkan: Judul "${titleCheck.existingTitle || novel.title}" sudah terdaftar di ${
+        titleCheck.source === "catalog" ? "katalog" : "antrean pengajuan"
+      }.`;
+      addTerminalLog(
+        "WARN",
+        `[${novel.title}] DIBATALKAN: Judul "${titleCheck.existingTitle || novel.title}" sudah ada di ${
+          titleCheck.source === "catalog" ? "katalog database" : "antrean pengajuan"
+        }. Upload dibatalkan untuk menghindari duplikasi.`,
+        "warn"
+      );
+      setNovelsQueue((prev) =>
+        prev.map((item, idx) =>
+          idx === i
+            ? {
+                ...item,
+                status: "error",
+                errorMessage: errMsg,
+              }
+            : item
+        )
+      );
+      continue;
+    }
 
     try {
       const res = await publishNovelAndChaptersToDatabase(
@@ -417,6 +461,9 @@ export async function startBatchImport() {
         const errMsg = res.error?.message || (typeof res.error === "string" ? res.error : "Gagal menyimpan novel atau bab ke Supabase.");
         throw new Error(errMsg);
       }
+
+      if (curTitleNorm) seenInBatch.add(curTitleNorm);
+      if (curRawNorm) seenInBatch.add(curRawNorm);
 
       setNovelsQueue((prev) =>
         prev.map((item, idx) => (idx === i ? { ...item, status: "success", errorMessage: undefined } : item))
